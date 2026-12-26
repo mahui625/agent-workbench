@@ -225,6 +225,10 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
       <textarea id="desc"></textarea>
       <label for="assignee">执行 Agent</label>
       <select id="assignee"><option value="">自动派单</option></select>
+      <div id="advOpts" style="margin-top:8px;display:none">
+        <label style="font-size:11px"><input type="checkbox" id="optCode"> code 类（独立 worktree）</label>
+        <label style="font-size:11px"><input type="checkbox" id="optRace"> 竞速双跑（约 2 倍 token）</label>
+      </div>
       <div style="margin-top:14px"><button class="primary" type="submit" style="width:100%">加入队列</button></div>
     </form>
     </details>
@@ -329,6 +333,12 @@ async function api(path, body) {
   return r.json();
 }
 
+function raceLoserLink(tid) {
+  const e = (state.events || []).slice().reverse().find(x => x.event === "RACE_WINNER" && x.task_id === tid);
+  const p = e && e.data && e.data.loser_artifact;
+  return p ? `<div class="pre"><b>败者对照</b> <a href="/artifacts/${encodeURI(p)}" target="_blank" style="color:var(--blue)">${esc(p)}</a></div>` : "";
+}
+
 function quotaNote(id) {
   if (!state.quota_aware) return "";
   const d = (state.runtime || {})[id] || {};
@@ -398,6 +408,7 @@ function renderCols() {
       <span>#${esc(t.id.slice(-4))}</span>
       <span>${esc([t.executor, t.reviewer].filter(Boolean).map(agentName).join(" → ") || "-")}</span>
       ${t.branch ? `<span class="pill" title="${esc(t.worktree || "")}">${esc(t.branch)}</span>` : ""}
+      ${t.race_winner ? `<span class="pill">竞速胜 ${esc(t.race_winner)}</span>` : ""}
       ${t.diff_stat ? `<span title="${esc(short(t.diff_stat, 200))}">diff</span>` : ""}
       ${t.branch && t.status === "DONE" ? `<span class="arowacts"><button class="sm" data-wact="merge" data-id="${esc(t.id)}">合并</button><button class="sm" data-wact="clean" data-id="${esc(t.id)}">清理</button></span>` : ""}
     </div>`).join("")}
@@ -420,6 +431,8 @@ function card(t) {
       <div class="pre"><b>产出</b> ${esc(cut(t.output || "（尚未产出）", 1600))}</div>
       ${t.artifact ? `<div class="pre"><b>成果</b> <a href="/artifacts/${encodeURI(t.artifact)}" target="_blank" style="color:var(--blue)">${esc(t.artifact)}</a></div>` : ""}
       ${t.branch ? `<div class="pre"><b>worktree</b> ${esc(t.branch)} ｜ <b>diff</b> ${esc(short(t.diff_stat || "无改动", 240))}</div>` : ""}
+      ${t.race_slots && t.race_slots.length ? `<div class="pre"><b>竞速双槽</b> ${esc(t.race_slots.map(s => `${s.slot}:${agentName(s.executor)}(${s.status})${s.branch ? " " + s.branch : ""}`).join(" ｜ "))}${t.race_winner ? " ｜ 胜者 " + esc(t.race_winner) : ""}</div>` : ""}
+      ${raceLoserLink(t.id)}
     </details>
     ${acts}
   </div>`;
@@ -534,6 +547,8 @@ function render() {
   ctrl.textContent = state.paused ? "开始派单" : "暂停派单";
   ctrl.className = state.paused ? "primary" : "";
   document.getElementById("updated").textContent = new Date().toLocaleTimeString("zh-CN", {hour12:false});
+  const ao = document.getElementById("advOpts");
+  if (ao) ao.style.display = (state.worktree_enabled || state.race_enabled) ? "block" : "none";
   renderAgents(); renderStats(); renderGate(); renderCols(); renderFeed(); renderChat(); renderDesktop(); renderShared(); renderArtifacts(); renderAttachments();
 }
 
@@ -623,9 +638,14 @@ document.getElementById("form").addEventListener("submit", async e => {
   const description = document.getElementById("desc").value.trim();
   const assignee = document.getElementById("assignee").value || null;
   if (!title) return;
-  await api("/api/tasks", {title, description, assignee});
+  const body = {title, description, assignee};
+  if (state.worktree_enabled && document.getElementById("optCode").checked) body.kind = "code";
+  if (state.race_enabled && document.getElementById("optRace").checked) body.race = true;
+  await api("/api/tasks", body);
   document.getElementById("title").value = "";
   document.getElementById("desc").value = "";
+  document.getElementById("optCode").checked = false;
+  document.getElementById("optRace").checked = false;
   refresh();
 });
 

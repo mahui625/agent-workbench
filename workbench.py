@@ -250,16 +250,19 @@ def log_event(event, task_id, data=None):
     global EVENT_SEQ
     rec = {"ts": now(), "event": event, "task_id": task_id, "data": sanitize(data or {})}
     line = json.dumps(rec, ensure_ascii=False)
-    with DISK_LOCK:
-        with LEDGER_PATH.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    EVENTS.append(rec)
-    EVENT_SEQ += 1
-    if len(EVENTS) > MEM_EVENTS_MAX:
-        del EVENTS[:-MEM_EVENTS_MAX]
-    apply_event(rec)
-    emit_chat(rec)
-    ai_log_from_event(rec)
+    # 磁盘落盘 + 内存回放 + 播报必须在同一把调度锁内，且锁序恒为 LOCK → DISK_LOCK，
+    # 否则竞速双槽的 EXEC_DONE 与派单动作会交错覆盖 race_slots。
+    with LOCK:
+        with DISK_LOCK:
+            with LEDGER_PATH.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        EVENTS.append(rec)
+        EVENT_SEQ += 1
+        if len(EVENTS) > MEM_EVENTS_MAX:
+            del EVENTS[:-MEM_EVENTS_MAX]
+        apply_event(rec)
+        emit_chat(rec)
+        ai_log_from_event(rec)
     return rec
 
 
@@ -267,16 +270,17 @@ def log_brief(event, bid, data=None):
     """需求编排事件：与任务账本分文件，同样 append-only 脱敏落盘。"""
     global EVENT_SEQ
     rec = {"ts": now(), "event": event, "task_id": bid, "data": sanitize(data or {})}
-    with DISK_LOCK:
-        with BRIEF_PATH.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    EVENTS.append(rec)
-    EVENT_SEQ += 1
-    if len(EVENTS) > MEM_EVENTS_MAX:
-        del EVENTS[:-MEM_EVENTS_MAX]
-    apply_event(rec)
-    emit_chat(rec)
-    ai_log_from_event(rec)
+    with LOCK:
+        with DISK_LOCK:
+            with BRIEF_PATH.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        EVENTS.append(rec)
+        EVENT_SEQ += 1
+        if len(EVENTS) > MEM_EVENTS_MAX:
+            del EVENTS[:-MEM_EVENTS_MAX]
+        apply_event(rec)
+        emit_chat(rec)
+        ai_log_from_event(rec)
     return rec
 
 
@@ -328,6 +332,8 @@ def emit_chat(rec):
         who_by = "拆解官派发" if bid else "先生派发"
         post_chat(planner or "scheduler", "dispatch", tid, f"{who_by}《{title}》→ {who}", [ex] if ex else [], role="派单")
     elif ev == "STATE_CHANGED" and d.get("status") == "ASSIGNED":
+        if "race_slots" in d:
+            return                          # 竞速槽由 race_assign 单独播报，避免重复且不带错的审核人
         ex, rv = d.get("executor"), d.get("reviewer")
         post_chat("scheduler", "assign", tid,
                   f"@{nm(ex)} 接单（第 {t.get('round', 1)} 轮）；完成后交 @{nm(rv)} 审核。" +
@@ -340,8 +346,10 @@ def emit_chat(rec):
         if err:
             post_chat(ex or "scheduler", "error", tid, f"执行异常：{err[:300]}", [ex] if ex else [], role="执行异常")
         else:
+            sl = d.get("slot")
+            head = ("竞速 %s 槽执行完成：" % sl) if sl else ("@%s 执行完成，请审核：" % nm(rv))
             post_chat(ex or "scheduler", "report", tid,
-                      f"@{nm(rv)} 执行完成，请审核：{(out or '（无产出）')[:700]}", [rv] if rv else [], role="执行")
+                      head + (out or "（无产出）")[:700], [rv] if rv else [], role="执行")
             if d.get("artifact"):
                 post_chat(ex or "scheduler", "pass", tid,
                           f"产出已落盘：{d['artifact']}", [], role="成果")
@@ -349,9 +357,17 @@ def emit_chat(rec):
         rv = d.get("review") or {}
         reviewer, ex = rv.get("reviewer"), rv.get("executor")
         issues = "；".join(rv.get("issues") or [])
+        win = rv.get("winner")
         post_chat(reviewer or "scheduler", "review", tid,
-                  f"审核结论 {rv.get('verdict')}｜{rv.get('summary', '')}" + (f"｜问题：{issues}" if issues else ""),
+                  f"审核结论 {rv.get('verdict')}" + (f"｜竞速胜者 {win} 槽" if win else "") +
+                  f"｜{rv.get('summary', '')}" + (f"｜问题：{issues}" if issues else ""),
                   [ex] if ex else [], role="审核")
+    elif ev == "RACE_WINNER":
+        post_chat("scheduler", "pass", tid,
+                  "竞速比选完成：%s 槽胜出（@%s）；败者产出已归档备查%s。" %
+                  (d.get("slot", ""), AGENT_MAP.get(d.get("executor"), {}).get("name", "-"),
+                   "：" + d["loser_artifact"] if d.get("loser_artifact") else ""),
+                  [d.get("executor")] if d.get("executor") else [], role="比选")
     elif ev == "STATE_CHANGED" and d.get("status") == "REWORK_QUEUED":
         ex = d.get("assignee") or t.get("executor")
         rv = t.get("reviewer")
@@ -416,7 +432,12 @@ def recompute_busy():
     global BUSY
     BUSY = {aid: None for aid in AGENT_MAP}
     for x in TASKS.values():
-        if x["status"] == "ASSIGNED" and x.get("executor") in BUSY:
+        if x["status"] == "ASSIGNED" and x.get("race_slots"):
+            # 竞速双槽各自占一个 Agent，与普通任务共用同一套单飞锁
+            for s in x["race_slots"]:
+                if s.get("status") == "RUNNING" and s.get("executor") in BUSY:
+                    BUSY[s["executor"]] = x["id"]
+        elif x["status"] == "ASSIGNED" and x.get("executor") in BUSY:
             BUSY[x["executor"]] = x["id"]
         elif x["status"] == "REVIEWING" and x.get("reviewer") in BUSY:
             BUSY[x["reviewer"]] = x["id"]
@@ -506,13 +527,39 @@ def apply_event(rec):
             if k in d:
                 t[k] = d[k]
     elif ev == "EXEC_DONE":
+        slot = d.get("slot")
+        if slot and t.get("race_slots"):
+            slots = [dict(s) for s in t["race_slots"]]
+            for s in slots:
+                if s.get("slot") == slot:
+                    s["status"] = "DONE"
+                    s["output"] = d.get("output", "")
+                    s["artifact"] = d.get("artifact", "")
+                    s["gen"] = ""
+                    if "diff_stat" in d:
+                        s["diff_stat"] = d["diff_stat"]
+                    if d.get("error"):
+                        s["status"] = "FAILED"
+                        s["error"] = d["error"]
+            t["race_slots"] = slots
+            t["output"] = "\n".join("[%s] %s" % (s.get("slot"), (s.get("output") or "")[:600])
+                                    for s in slots)
+        else:
+            t["output"] = d.get("output", "")
+            if d.get("artifact"):
+                t["artifact"] = d["artifact"]
+            if "error" in d:
+                t["error"] = d["error"]
+            if "diff_stat" in d:
+                t["diff_stat"] = d["diff_stat"]
+    elif ev == "RACE_WINNER":
+        t["race_winner"] = d.get("slot", "")
+        t["executor"] = d.get("executor")
+        t["artifact"] = d.get("artifact", "")
         t["output"] = d.get("output", "")
-        if d.get("artifact"):
-            t["artifact"] = d["artifact"]
-        if "error" in d:
-            t["error"] = d["error"]
-        if "diff_stat" in d:
-            t["diff_stat"] = d["diff_stat"]
+        t["worktree"] = d.get("worktree", "")
+        t["branch"] = d.get("branch", "")
+        t["diff_stat"] = d.get("diff_stat", "")
     elif ev == "REVIEW_DONE":
         t["review"] = d.get("review", {})
     elif ev == "HUMAN_DECISION":
@@ -575,10 +622,18 @@ def replay():
         elif t["status"] == "REVIEWING":
             recover.append((t["id"], "REVIEW_WAIT", t.get("executor")))
     for tid, status, executor in recover:
-        log_event("STATE_CHANGED", tid, {
-            "status": status, "executor": executor if status == "QUEUED" else None,
-            "reviewer": None, "gen": "", "error": "服务重启，自动回退后继续",
-        })
+        d = {"status": status, "executor": executor if status == "QUEUED" else None,
+             "reviewer": None, "gen": "", "error": "服务重启，自动回退后继续"}
+        t = TASKS.get(tid) or {}
+        if status == "QUEUED" and t.get("race_slots"):
+            # 竞速双槽从账本恢复：运行中的槽退回待派，避免重启后 BUSY 锁僵死
+            slots = [dict(s) for s in t["race_slots"]]
+            for s in slots:
+                if s.get("status") == "RUNNING":
+                    s["status"] = "PENDING"
+                    s["gen"] = ""
+            d["race_slots"] = slots
+        log_event("STATE_CHANGED", tid, d)
         log_event("RECOVERED", tid, {"status": status})
     # worktree 路径从账本恢复；目录不在时停在人工闸门，绝不静默重建
     if WORKTREE_ENABLED:
@@ -776,7 +831,9 @@ def ai_log_from_event(rec):
     if ev == "TASK_CREATED":
         who = "调度官拆解派发子任务" if d.get("brief_id") else "先生派发任务"
         ai_log("INFO", ev, tid, summary=f"{who}《{t.get('title', tid)}》",
-               status="QUEUED", result="CREATED", context={**base, "assignee": d.get("assignee"), "brief_id": d.get("brief_id")})
+               status="QUEUED", result="CREATED",
+               context={**base, "assignee": d.get("assignee"), "brief_id": d.get("brief_id"),
+                        "kind": d.get("kind"), "race": d.get("race")})
     elif ev == "STATE_CHANGED":
         st = d.get("status")
         lv = "ERROR" if st == "BLOCKED" else ("WARN" if st in ("REWORK_QUEUED", "CANCELLED") else "INFO")
@@ -793,7 +850,8 @@ def ai_log_from_event(rec):
         ai_log("INFO" if ok else "ERROR", ev, tid, agent=t.get("executor"), role="executor",
                result="OK" if ok else "ERROR",
                summary=(err or out)[:400] or "（无产出）",
-               metrics={"output_chars": len(out), "error_chars": len(err)}, context=base)
+               metrics={"output_chars": len(out), "error_chars": len(err)},
+               context={**base, "slot": d.get("slot"), "diff_stat": (d.get("diff_stat") or "")[:300]})
     elif ev == "REVIEW_DONE":
         rv = d.get("review") or {}
         v = rv.get("verdict")
@@ -834,6 +892,12 @@ def ai_log_from_event(rec):
         st = d.get("status")
         ai_log("WARN" if st in ("WAITING_HUMAN", "CANCELLED") else "INFO", ev, tid, result=st,
                summary=d.get("reason") or f"需求状态流转至 {st}", context={"brief_id": tid, "status": st})
+    elif ev == "RACE_WINNER":
+        ai_log("INFO", ev, tid, agent=d.get("executor"), role="executor", result="WINNER",
+               summary=d.get("summary") or ("竞速 %s 槽胜出" % d.get("slot", "")),
+               context={**base, "slot": d.get("slot"), "artifact": d.get("artifact"),
+                        "loser_artifact": d.get("loser_artifact"), "branch": d.get("branch"),
+                        "score_a": d.get("score_a"), "score_b": d.get("score_b")})
     elif ev in ("WORKTREE_MERGED", "WORKTREE_CLEANED"):
         res = d.get("result")
         ai_log("ERROR" if res == "CONFLICT" else ("WARN" if res != "OK" else "INFO"), ev, tid,
@@ -1556,7 +1620,7 @@ def worktree_review_block(task, slot=None):
     wt, br, stat = task_worktree(task, slot)
     if not wt:
         return ""
-    suffix = ""
+    suffix = str(slot).lower() if slot else ""
     rel = "%s/%s.diff" % (task.get("brief_id") or "standalone", worktree_name(task["id"], suffix))
     p, _ = _artifact_path(rel, must_exist=True)
     full = p.read_text(encoding="utf-8", errors="replace")[:6000] if p else ""
@@ -1627,6 +1691,65 @@ def worktree_human_action(tid, action):
     if action == "clean":
         return worktree_clean(t, tid, branches, dirs)
     return {"error": "action must be merge or clean"}
+
+
+# ---------- 同题竞速（借鉴 Orca：重要任务双跑比选，token 换质量） ----------
+
+def race_slot(t, slot):
+    return next((s for s in (t.get("race_slots") or []) if s.get("slot") == slot), None)
+
+
+def race_slots_copy(t):
+    return [dict(s) for s in (t.get("race_slots") or [])]
+
+
+def race_reviewer(t, reserved=None):
+    """第三个 Agent 做对比审核：沿审核环找下一位不在两个执行槽里的就绪者。"""
+    pool = [a for a in ready_ids() if not (reserved and reserved.get(a) is not None)]
+    exs = {s.get("executor") for s in (t.get("race_slots") or [])}
+    cur = (t.get("race_slots") or [{}])[0].get("executor")
+    seen = set()
+    for _ in range(len(RING) + 1):
+        cur = RING.get(cur)
+        if not cur or cur in seen:
+            break
+        seen.add(cur)
+        if cur in pool and cur not in exs:
+            return cur
+    return next((a for a in pool if a not in exs), None)
+
+
+def race_loser_artifact(t, loser):
+    """败者产出归档备查：output/<brief_id>/<task_id>_race_loser_R<轮>.md。"""
+    rel = "%s/%s_race_loser_R%d.md" % (t.get("brief_id") or "standalone",
+                                       worktree_name(t["id"]), t.get("round", 1))
+    ok, _ = tool_write_artifact({"path": rel,
+                                 "content": clip_utf8(loser.get("output") or "（败者槽无产出）", ARTIFACT_MAX - 64)})
+    return "output/" + rel if ok else ""
+
+
+def race_review_prompt(task, reviewer_id):
+    """对比式审核：A/B 各截断 6000 字，输出带 winner 的 JSON。"""
+    rv = AGENT_MAP[reviewer_id]["name"]
+    slots = task.get("race_slots") or []
+    a, b = race_slot(task, "A") or {}, race_slot(task, "B") or {}
+    nm = lambda aid: AGENT_MAP.get(aid, {}).get("name", aid or "-")
+    return (
+        f"你是审核官 {rv}，对比两位 Agent 独立完成同一任务的两份产出，选出胜者。不要自己动手改文件。\n\n"
+        f"【任务标题】{task['title']}\n"
+        f"【任务要求】{task['description'] or task['title']}{notes_block(task)}\n"
+        f"【执行轮次】第 {task['round']} 轮\n"
+        f"【A 槽 · {nm(a.get('executor'))}】\n{(a.get('output') or '（无产出）')[:6000]}\n"
+        + worktree_review_block(task, "A")
+        + f"【B 槽 · {nm(b.get('executor'))}】\n{(b.get('output') or '（无产出）')[:6000]}\n"
+        + worktree_review_block(task, "B")
+        + shared_context_block(task) + "\n"
+        + "请严格只输出一个 JSON 对象，不要 Markdown 代码块、不要其他文字：\n"
+        '{"verdict":"PASS或REJECT","winner":"A或B","score_a":0到100的整数,"score_b":0到100的整数,'
+        '"issues":["具体问题列表"],"summary":"为什么选胜者、为什么不选另一份"}\n'
+        "判定标准：是否真正完成任务、有无明显错误或遗漏、产出是否可交付、是否复用了共享资料、"
+        "代码改动是否只涉及任务范围；两份都不合格就 REJECT 但仍要给出 winner（返工只重跑胜者槽）。"
+    )
 
 
 # ---------- 需求附件：文件（含图片）落盘 / 链接校验 / 上下文注入 ----------
@@ -2298,7 +2421,9 @@ def execute_tool(name, args, tid=None, executor_id=None):
     if name == "write_artifact" and tid and WORKTREE_ENABLED:
         t = TASKS.get(tid) or {}
         if t.get("kind") == "code":
-            wt, _, _ = task_worktree(t)
+            slot = next((s.get("slot") for s in (t.get("race_slots") or [])
+                         if s.get("executor") == executor_id and s.get("status") == "RUNNING"), None)
+            wt, _, _ = task_worktree(t, slot)
             rel = str(args.get("path") or "").strip().replace("\\", "/")
             if wt and rel and not rel.startswith(("output/", "shared/", "attachments/")):
                 wt_target = (wt, rel, str(args.get("content", "")))
@@ -2370,13 +2495,13 @@ def clip_utf8(s, max_bytes):
     return b[:max_bytes].decode("utf-8", errors="ignore")
 
 
-def auto_artifact(tid, text, bid=None, round_no=1):
-    """保底：任务最终文字产出按轮次落盘，不覆盖历史版本。"""
+def auto_artifact(tid, text, bid=None, round_no=1, suffix=""):
+    """保底：任务最终文字产出按轮次落盘，不覆盖历史版本；竞速双槽用 suffix 区分。"""
     if not (text or "").strip():
         return ""
     folder = bid or "standalone"
     name = re.sub(r"[^A-Za-z0-9_-]", "", tid) or uuid.uuid4().hex[:8]
-    rel = "%s/%s_R%d.md" % (folder, name, round_no)
+    rel = "%s/%s%s_R%d.md" % (folder, name, ("_" + suffix) if suffix else "", round_no)
     ok, res = tool_write_artifact({"path": rel, "content": clip_utf8(text, ARTIFACT_MAX - 64)})
     if not ok:
         return ""
@@ -2621,6 +2746,8 @@ def parse_verdict(text):
                 "score": obj.get("score"),
                 "issues": obj.get("issues", []),
                 "summary": obj.get("summary", ""),
+                "winner": str(obj.get("winner") or "").upper(),
+                "score_a": obj.get("score_a"), "score_b": obj.get("score_b"),
                 "parse": "json",
             }
     low = (text or "").upper()
@@ -2677,19 +2804,25 @@ def execute_with_tools(tid, agent, prompt):
     return 1, "", "工具调用步数超限"
 
 
-def do_execute(tid, executor_id, gen=None):
+def do_execute(tid, executor_id, gen=None, slot=None):
     t = TASKS[tid]
     agent = AGENT_MAP[executor_id]
     t0 = time.perf_counter()
 
     def alive():
-        """停滞重试后 gen 会变；旧线程的结果必须丢弃，不得回写或改状态。"""
+        """停滞重试后 gen 会变；旧线程的结果必须丢弃，不得回写或改状态。竞速槽看槽内 gen。"""
+        if slot:
+            s = race_slot(t, slot)
+            return bool(s and s.get("gen") == gen and s.get("status") == "RUNNING")
         return gen is None or t.get("gen") == gen
 
     try:
         if LIVE:
             prompt = (t["description"] or t["title"]) + notes_block(t)
-            wt0, _, _ = task_worktree(t)
+            if slot:
+                prompt += ("\n【同题竞速】你是 %s 槽，独立完成本任务；另一槽由别的 Agent 同时在做，"
+                           "不要参考或等待对方产出，审核官会比较两份产出选优。" % slot)
+            wt0, _, _ = task_worktree(t, slot)
             isolated = bool(WORKTREE_ENABLED and t.get("kind") == "code" and wt0)
             cwd = Path(wt0) if isolated else agent.get("cwd", BASE)
             if isolated and TOOLS_ENABLED and CFG.get("backend") == "api":
@@ -2709,7 +2842,8 @@ def do_execute(tid, executor_id, gen=None):
                             "或切回 API 通道；详见配置页『CLI 直连就绪』）")
                 elif re.search(r"404 Not Found|ResourceNotFound|unexpected status", err_tail, re.I):
                     hint = "（模型提供方接口不可用，请检查该 CLI 的模型配置）"
-                log_event("EXEC_DONE", tid, {"output": out[:20000], "error": err_tail})
+                log_event("EXEC_DONE", tid, dict({"output": out[:20000], "error": err_tail},
+                                                 **({"slot": slot} if slot else {})))
                 ai_log("ERROR", "AGENT_EXEC", tid, agent=executor_id, role="executor",
                        result="ERROR", summary=err_tail[:300],
                        duration_ms=int((time.perf_counter() - t0) * 1000),
@@ -2720,33 +2854,38 @@ def do_execute(tid, executor_id, gen=None):
                         hold_brief_for_task(tid)
                 return
         else:
-            out = (f"[DRY-RUN] {agent['name']} 完成「{t['title']}」第 {t['round']} 轮执行。"
+            out = (f"[DRY-RUN] {agent['name']} 完成「{t['title']}」第 {t['round']} 轮执行"
+                   f"{'（竞速 ' + slot + ' 槽）' if slot else ''}。"
                    f"产出摘要：已按任务要求给出方案与可检查的交付要点。")
             err = ""
         if not alive():
             return
-        artifact = auto_artifact(tid, out, t.get("brief_id"), t.get("round", 1)) if (LIVE and out) else ""
-        extra = {}
+        artifact = (auto_artifact(tid, out, t.get("brief_id"), t.get("round", 1),
+                                  "race" + slot if slot else "") if (LIVE and out) else "")
+        extra = {"slot": slot} if slot else {}
         if WORKTREE_ENABLED and t.get("kind") == "code":
-            wt, br, _ = task_worktree(t)
+            wt, br, _ = task_worktree(t, slot)
             if wt:
                 stat, full = worktree_diff(wt)
-                diff_rel = worktree_diff_artifact(t, full)
+                diff_rel = worktree_diff_artifact(t, full, str(slot).lower() if slot else "")
                 extra["diff_stat"] = stat or "（worktree 内无文件改动）"
                 if diff_rel:
                     post_chat(executor_id or "scheduler", "pass", tid,
                               "代码 diff 已落盘：" + diff_rel, [], role="成果")
+        # EXEC_DONE 会把竞速槽状态从 RUNNING 改成 DONE 并清 gen；先用回写前的有效性判定
+        was_alive = alive()
         log_event("EXEC_DONE", tid, dict({"output": out[:20000], "error": err[-2000:],
                                          "artifact": artifact}, **extra))
         ai_log("INFO", "AGENT_EXEC", tid, agent=executor_id, role="executor",
                result="OK", summary=out[:300],
                duration_ms=int((time.perf_counter() - t0) * 1000),
                context={"round": t["round"], "mode": "dry-run" if not LIVE else "live",
-                        "artifact": artifact})
+                        "artifact": artifact, "slot": slot})
     except Exception as e:
         if not alive():
             return
-        log_event("EXEC_DONE", tid, {"output": "", "error": str(e)})
+        log_event("EXEC_DONE", tid, dict({"output": "", "error": str(e)},
+                                         **({"slot": slot} if slot else {})))
         ai_log("ERROR", "AGENT_EXEC", tid, agent=executor_id, role="executor",
                result="EXCEPTION", summary=str(e),
                duration_ms=int((time.perf_counter() - t0) * 1000), context={"round": t["round"]})
@@ -2756,7 +2895,26 @@ def do_execute(tid, executor_id, gen=None):
                 hold_brief_for_task(tid)
         return
     with LOCK:
-        if alive() and TASKS[tid]["status"] == "ASSIGNED":
+        if was_alive and TASKS[tid]["status"] == "ASSIGNED":
+            if slot:
+                slots = t.get("race_slots") or []
+                if all(s.get("status") in ("DONE", "FAILED") for s in slots):
+                    rv = race_reviewer(t)
+                    if rv:
+                        change_state(tid, "REVIEW_WAIT", reviewer=rv)
+                        post_chat("scheduler", "assign", tid,
+                                  "竞速 A/B 双槽均已完成，交 @%s 对比审核选优。" %
+                                  AGENT_MAP[rv]["name"], [rv], role="派单")
+                    else:
+                        log_event("REVIEW_DONE", tid, {"review": {
+                            "verdict": "PASS", "score": 80, "issues": [],
+                            "summary": "竞速双槽完成但审核环无第三位可用 Agent，跳过比选自动闭环",
+                            "reviewer": "", "executor": executor_id, "round": t["round"]}})
+                        change_state(tid, "DONE", reviewer="", error="")
+                else:
+                    post_chat(executor_id or "scheduler", "report", tid,
+                              "竞速 %s 槽已完成，等待另一槽产出。" % slot, [], role="执行")
+                return
             rv = ring_next(executor_id)
             if rv:
                 change_state(tid, "REVIEW_WAIT", executor=executor_id, reviewer=rv)
@@ -2778,7 +2936,9 @@ def do_review(tid, executor_id, reviewer_id, gen=None):
 
     try:
         if LIVE:
-            rc, out, err = run_agent(agent, review_prompt(t, executor_id, reviewer_id), agent.get("cwd", BASE))
+            prompt = (race_review_prompt(t, reviewer_id) if (t.get("race") and t.get("race_slots"))
+                      else review_prompt(t, executor_id, reviewer_id))
+            rc, out, err = run_agent(agent, prompt, agent.get("cwd", BASE))
             if agent.get("out_flag") and '"verdict"' not in out:
                 errs = []
                 for line in out.splitlines():
@@ -2794,8 +2954,13 @@ def do_review(tid, executor_id, reviewer_id, gen=None):
             if verdict["verdict"] == "UNKNOWN":
                 verdict["error"] = err[-1000:]
         else:
-            # 演示闭环：第 1 轮故意封驳一次，第 2 轮放行
-            if t["round"] == 1:
+            # 演示闭环：第 1 轮故意封驳一次，第 2 轮放行；竞速演示第 1 轮给 winner 走返工路径
+            if t.get("race") and t.get("race_slots"):
+                verdict = {"verdict": "REJECT", "score": 66, "winner": "A",
+                           "score_a": 70, "score_b": 61,
+                           "issues": ["两份产出都缺少可验证的验收标准"],
+                           "summary": "A 略优但双双不合格，只重跑 A 槽，B 保留作对照", "parse": "dry-run"}
+            elif t["round"] == 1:
                 verdict = {
                     "verdict": "REJECT", "score": 62,
                     "issues": ["产出缺少可验证的验收标准，请补充具体检查项与交付物"],
@@ -2817,9 +2982,39 @@ def do_review(tid, executor_id, reviewer_id, gen=None):
            "AGENT_REVIEW", tid, agent=reviewer_id, role="reviewer", result=v,
            summary=str(verdict.get("summary") or verdict.get("error") or "")[:300],
            duration_ms=int((time.perf_counter() - t0) * 1000),
-           context={"round": t["round"], "score": verdict.get("score"), "issues_count": len(verdict.get("issues") or [])})
+           context={"round": t["round"], "score": verdict.get("score"),
+                    "issues_count": len(verdict.get("issues") or []), "winner": verdict.get("winner"),
+                    "score_a": verdict.get("score_a"), "score_b": verdict.get("score_b")})
     with LOCK:
         if not alive() or TASKS[tid]["status"] != "REVIEWING":
+            return
+        if t.get("race") and t.get("race_slots"):
+            winner = str(verdict.get("winner") or "").upper()
+            ws = race_slot(t, winner) if winner in ("A", "B") else None
+            if not ws:
+                change_state(tid, "BLOCKED", reviewer=reviewer_id,
+                             error="竞速审核未给出有效 winner（A/B），触发人工闸门")
+                hold_brief_for_task(tid)
+                return
+            loser = race_slot(t, "B" if winner == "A" else "A") or {}
+            if verdict["verdict"] == "PASS" and not verdict.get("needs_human"):
+                loser_path = race_loser_artifact(t, loser)
+                log_event("RACE_WINNER", tid, {
+                    "slot": winner, "executor": ws.get("executor"), "artifact": ws.get("artifact", ""),
+                    "output": ws.get("output", ""), "worktree": ws.get("worktree", ""),
+                    "branch": ws.get("branch", ""), "diff_stat": ws.get("diff_stat", ""),
+                    "loser_artifact": loser_path, "summary": verdict.get("summary", ""),
+                    "score_a": verdict.get("score_a"), "score_b": verdict.get("score_b")})
+                change_state(tid, "DONE", reviewer=reviewer_id, error="")
+            elif verdict["verdict"] == "REJECT" and t["round"] < MAX_ROUNDS and not verdict.get("needs_human"):
+                change_state(tid, "REWORK_QUEUED", executor=None, reviewer=None,
+                             round=t["round"] + 1, assignee=ws.get("executor"), race=False,
+                             error="竞速双份均不合格，仅胜者 %s 槽返工（败者保留作对照）" % winner)
+            else:
+                reason = "审核格式无法解析" if verdict["verdict"] == "UNKNOWN" else (
+                    "达到最大返工轮次" if verdict["verdict"] == "REJECT" else "审核未通过")
+                change_state(tid, "BLOCKED", reviewer=reviewer_id, error=f"{reason}，触发人工闸门")
+                hold_brief_for_task(tid)
             return
         if verdict["verdict"] == "PASS" and not verdict.get("needs_human"):
             change_state(tid, "DONE", reviewer=reviewer_id, error="")
@@ -3182,6 +3377,8 @@ def collect_dispatch_actions():
     acts = []
     reserved = dict(BUSY)
     ordered = sorted(TASKS.values(), key=lambda x: (PRIORITY_RANK.get(x.get("priority"), 2), x["created_at"]))
+    racing_active = sum(1 for x in TASKS.values() if x.get("race") and x.get("race_slots")
+                        and x["status"] in ("ASSIGNED", "REVIEW_WAIT", "REVIEWING"))
     for t in ordered:
         if t["status"] in ("QUEUED", "REWORK_QUEUED"):
             bid = t.get("brief_id")
@@ -3189,12 +3386,50 @@ def collect_dispatch_actions():
                 continue
             if not deps_ready(t):
                 continue
+            if RACE_ENABLED and t.get("race"):
+                if t.get("race_slots"):
+                    # 重启/停滞重试后：把 PENDING 槽重新派出去，不重建槽、不丢另一槽结果
+                    pool = [a for a in ready_ids() if reserved.get(a) is None]
+                    for s in t["race_slots"]:
+                        if s.get("status") != "PENDING" or not pool:
+                            continue
+                        ex = s.get("executor") if s.get("executor") in pool else pool.pop(0)
+                        pool = [a for a in pool if a != ex]
+                        reserved[ex] = t["id"]
+                        acts.append(("race_assign", t["id"], s["slot"], ex, uuid.uuid4().hex[:8]))
+                    continue
+                if racing_active >= RACE_MAX_PARALLEL:
+                    runtime_notice("race-wait",
+                                   "竞速并发已达上限 %d，任务排队等待空位。" % RACE_MAX_PARALLEL, t["id"])
+                    continue
+                pool = [a for a in ready_ids() if reserved.get(a) is None]
+                if len(pool) < 3:
+                    acts.append(("race_degrade", t["id"], "就绪 Agent 不足 3 位（2 执行 + 1 审核）"))
+                    continue
+                if QUOTA_AWARE:
+                    pool = sorted(pool, key=_exec_rank)
+                slots = [{"slot": sl, "executor": ex, "status": "PENDING", "output": "",
+                          "artifact": "", "gen": "", "worktree": "", "branch": "", "diff_stat": ""}
+                         for sl, ex in (("A", pool[0]), ("B", pool[1]))]
+                acts.append(("race_init", t["id"], slots))
+                for s in slots:
+                    ex = s["executor"]
+                    reserved[ex] = t["id"]
+                    acts.append(("race_assign", t["id"], s["slot"], ex, uuid.uuid4().hex[:8]))
+                racing_active += 1
+                continue
             ex = pick_executor(t)
             if ex and reserved.get(ex) is None:
                 reserved[ex] = t["id"]
                 acts.append(("assign", t["id"], ex, uuid.uuid4().hex[:8]))
     for t in ordered:
         if t["status"] == "REVIEW_WAIT":
+            if t.get("race") and t.get("race_slots"):
+                rv = race_reviewer(t, reserved)
+                if rv and reserved.get(rv) is None:
+                    reserved[rv] = t["id"]
+                    acts.append(("race_review", t["id"], rv, uuid.uuid4().hex[:8]))
+                continue
             ex = t["executor"]
             rv = ring_next(ex)
             if rv and reserved.get(rv) is None:
@@ -3238,8 +3473,15 @@ def run_action(act):
             return None
         log_event("AUTO_RETRY", tid, {"auto_retry": n, "reason": "停滞超过 %ds，自动重试第 %d 次" % (STALL_SEC, n)})
         if status == "ASSIGNED":
+            extra = {}
+            if t.get("race_slots"):
+                slots = race_slots_copy(t)
+                for s in slots:
+                    if s.get("status") == "RUNNING":
+                        s["status"], s["gen"] = "PENDING", ""
+                extra["race_slots"] = slots
             change_state(tid, "QUEUED", executor=None, reviewer=None, auto_retry=n, gen="",
-                         error="停滞 %ds，自动重试第 %d 次" % (STALL_SEC, n))
+                         error="停滞 %ds，自动重试第 %d 次" % (STALL_SEC, n), **extra)
         else:
             change_state(tid, "REVIEW_WAIT", reviewer=None, auto_retry=n, gen="",
                          error="审核停滞 %ds，自动重试第 %d 次" % (STALL_SEC, n))
@@ -3254,6 +3496,75 @@ def run_action(act):
         change_state(tid, "BLOCKED", gen="", error=reason)
         hold_brief_for_task(tid)
         return None
+    if kind == "race_init":
+        _, tid, slots = act
+        t = TASKS.get(tid)
+        if not t or t["status"] not in ("QUEUED", "REWORK_QUEUED") or t.get("race_slots"):
+            return None
+        change_state(tid, t["status"], race_slots=slots)
+        nm = lambda a: AGENT_MAP.get(a, {}).get("name", a)
+        post_chat("scheduler", "dispatch", tid,
+                  "竞速双跑：《%s》A @%s / B @%s 独立完成，第三位对比审核选优；约 2 倍 token。" %
+                  (t.get("title", tid), nm(slots[0]["executor"]), nm(slots[1]["executor"])),
+                  [s["executor"] for s in slots], role="派单")
+        ai_log("INFO", "RACE_STARTED", tid, result="OK", summary="竞速双槽 A/B 建立",
+               context={"slots": [s["executor"] for s in slots], "title": t.get("title")})
+        return None
+    if kind == "race_degrade":
+        _, tid, reason = act
+        t = TASKS.get(tid)
+        if not t or not t.get("race") or t["status"] not in ("QUEUED", "REWORK_QUEUED"):
+            return None
+        change_state(tid, t["status"], race=False)
+        post_chat("scheduler", "gate", tid,
+                  "竞速任务《%s》降级为普通单跑：%s（不额外消耗 token）。" %
+                  (t.get("title", tid), reason), [], role="竞速降级")
+        ai_log("WARN", "RACE_DEGRADED", tid, result="DEGRADED", summary=reason,
+               context={"title": t.get("title")})
+        return None
+    if kind == "race_assign":
+        _, tid, slot, ex, gen = act
+        t = TASKS.get(tid)
+        if not t or t["status"] not in ("QUEUED", "REWORK_QUEUED", "ASSIGNED") or BUSY.get(ex) is not None:
+            return None
+        bid = t.get("brief_id")
+        if bid and (BRIEFS.get(bid) or {}).get("status") in ("WAITING_HUMAN", "NEEDS_HUMAN", "CANCELLED"):
+            return None
+        if not deps_ready(t):
+            return None
+        slots = race_slots_copy(t)
+        s = next((x for x in slots if x.get("slot") == slot), None)
+        if not s or s.get("status") != "PENDING":
+            return None
+        if WORKTREE_ENABLED and t.get("kind") == "code":
+            if s.get("worktree") and Path(s["worktree"]).is_dir():
+                pass                            # 返工 / 重试复用同一槽 worktree
+            elif git_repo():
+                ok, d, br, err = worktree_create(tid, slot.lower())
+                if not ok:
+                    change_state(tid, "BLOCKED", gen="", error="竞速槽 worktree 创建失败：" + err)
+                    hold_brief_for_task(tid)
+                    return None
+                s["worktree"], s["branch"] = str(d), br
+            else:
+                runtime_notice("wt-no-repo", "code 竞速任务：当前目录不是 git 仓库，worktree 隔离降级。", tid)
+        s.update(executor=ex, status="RUNNING", gen=gen)
+        BUSY[ex] = tid
+        change_state(tid, "ASSIGNED", race_slots=slots, gen="", error="")
+        post_chat("scheduler", "assign", tid,
+                  "竞速 %s 槽 → @%s 接单（第 %d 轮），与另一槽并行独立执行。" %
+                  (slot, AGENT_MAP[ex]["name"], t["round"]), [ex], role="派单")
+        return (do_execute, (tid, ex, gen, slot))
+    if kind == "race_review":
+        _, tid, rv, gen = act
+        t = TASKS.get(tid)
+        if not t or t["status"] != "REVIEW_WAIT" or not (t.get("race") and t.get("race_slots")):
+            return None
+        if race_reviewer(t) != rv or BUSY.get(rv) is not None:
+            return None
+        BUSY[rv] = tid
+        change_state(tid, "REVIEWING", reviewer=rv, gen=gen)
+        return (do_review, (tid, None, rv, gen))
     if kind == "assign":
         _, tid, ex, gen = act
         t = TASKS.get(tid)
