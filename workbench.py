@@ -90,7 +90,9 @@ OUTPUT_ROOT = BASE / "output"
 SHARED_ROOT = BASE / "shared"
 ATTACH_ROOT = BASE / "attachments"
 SHARED_PATH = BASE / "shared.jsonl"
-ARTIFACT_EXT = {".md", ".txt", ".html", ".json", ".csv", ".svg", ".yaml", ".yml", ".xml"}
+ARTIFACT_EXT = {".md", ".txt", ".html", ".json", ".csv", ".svg", ".yaml", ".yml", ".xml", ".diff"}
+CODE_EXT = ARTIFACT_EXT | {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".c", ".h",
+                           ".cpp", ".css", ".toml", ".ini", ".cfg", ".sh", ".bat", ".sql"}
 ARTIFACT_MAX = 512 * 1024
 SHARED_CONTEXT = bool(CFG.get("shared_context_enabled", True))
 SHARED_MAX_FILES = int(CFG.get("shared_max_files", 40))
@@ -328,7 +330,9 @@ def emit_chat(rec):
     elif ev == "STATE_CHANGED" and d.get("status") == "ASSIGNED":
         ex, rv = d.get("executor"), d.get("reviewer")
         post_chat("scheduler", "assign", tid,
-                  f"@{nm(ex)} 接单（第 {t.get('round', 1)} 轮）；完成后交 @{nm(rv)} 审核。", [ex, rv], role="派单")
+                  f"@{nm(ex)} 接单（第 {t.get('round', 1)} 轮）；完成后交 @{nm(rv)} 审核。" +
+                  (f"｜worktree {t.get('branch')}" if t.get("branch") else ""),
+                  [ex, rv], role="派单")
     elif ev == "EXEC_DONE":
         ex, rv = t.get("executor"), t.get("reviewer")
         err = (d.get("error") or "").strip()
@@ -362,6 +366,17 @@ def emit_chat(rec):
         post_chat("human", "note", tid, f"人工决策：{d.get('status')}（{d.get('note', '')}）", [], role="决策")
     elif ev == "HUMAN_NOTE":
         post_chat("human", "note", tid, d.get("text", ""), d.get("mentions") or [], role="插话")
+    elif ev == "WORKTREE_MERGED":
+        res, br = d.get("result"), d.get("branch", "")
+        post_chat("human", "pass" if res == "OK" else "gate", tid,
+                  ("分支 %s 已合并到当前工作区（人工触发）。" % br) if res == "OK" else
+                  ("合并 %s 冲突，已回滚合并尝试并停在人工闸门，不自动解决冲突。%s" %
+                   (br, (d.get("error") or "")[:200])), [], role="合并" if res == "OK" else "闸门")
+    elif ev == "WORKTREE_CLEANED":
+        res = d.get("result")
+        post_chat("human", "pass" if res == "OK" else "gate", tid,
+                  "worktree 清理%s：%s" % ("完成" if res == "OK" else "部分失败", d.get("reason", "")),
+                  [], role="清理")
     elif ev == "BRIEF_CREATED":
         post_chat("human", "brief", tid, d.get("text", ""), [], role="需求")
     elif ev == "BRIEF_DECOMPOSING":
@@ -471,6 +486,9 @@ def apply_event(rec):
             "priority": d.get("priority", "normal"),
             "auto_retry": 0,
             "gen": d.get("gen", ""),
+            "kind": "code" if str(d.get("kind", "")).lower() == "code" else "",
+            "worktree": "", "branch": "", "diff_stat": "",
+            "race": bool(d.get("race")), "race_slots": [], "race_winner": "",
             "created_at": rec["ts"],
             "updated_at": rec["ts"],
         }
@@ -481,7 +499,10 @@ def apply_event(rec):
         return
     t["updated_at"] = rec["ts"]
     if ev == "STATE_CHANGED":
-        for k in ("status", "executor", "reviewer", "round", "error", "assignee", "brief_id", "deps", "priority", "auto_retry", "gen"):
+        # 新字段进账本前必须在此白名单登记；旧账本缺字段走 TASK_CREATED 默认值，回放兼容。
+        for k in ("status", "executor", "reviewer", "round", "error", "assignee", "brief_id",
+                  "deps", "priority", "auto_retry", "gen", "kind", "worktree", "branch",
+                  "diff_stat", "race", "race_slots", "race_winner"):
             if k in d:
                 t[k] = d[k]
     elif ev == "EXEC_DONE":
@@ -490,6 +511,8 @@ def apply_event(rec):
             t["artifact"] = d["artifact"]
         if "error" in d:
             t["error"] = d["error"]
+        if "diff_stat" in d:
+            t["diff_stat"] = d["diff_stat"]
     elif ev == "REVIEW_DONE":
         t["review"] = d.get("review", {})
     elif ev == "HUMAN_DECISION":
@@ -557,6 +580,18 @@ def replay():
             "reviewer": None, "gen": "", "error": "服务重启，自动回退后继续",
         })
         log_event("RECOVERED", tid, {"status": status})
+    # worktree 路径从账本恢复；目录不在时停在人工闸门，绝不静默重建
+    if WORKTREE_ENABLED:
+        for t in list(TASKS.values()):
+            if t.get("kind") != "code" or t["status"] in ("DONE", "CANCELLED"):
+                continue
+            wts = ([s.get("worktree") for s in (t.get("race_slots") or [])]
+                   if t.get("race_slots") else [t.get("worktree")])
+            if any(w and not Path(w).is_dir() for w in wts):
+                log_event("STATE_CHANGED", t["id"], {
+                    "status": "BLOCKED", "gen": "",
+                    "error": "worktree 目录在服务重启后不存在，停在人工闸门，不静默重建"})
+                hold_brief_for_task(t["id"])
 
 
 def change_state(tid, status, **kw):
@@ -799,6 +834,13 @@ def ai_log_from_event(rec):
         st = d.get("status")
         ai_log("WARN" if st in ("WAITING_HUMAN", "CANCELLED") else "INFO", ev, tid, result=st,
                summary=d.get("reason") or f"需求状态流转至 {st}", context={"brief_id": tid, "status": st})
+    elif ev in ("WORKTREE_MERGED", "WORKTREE_CLEANED"):
+        res = d.get("result")
+        ai_log("ERROR" if res == "CONFLICT" else ("WARN" if res != "OK" else "INFO"), ev, tid,
+               agent="human", role="human", result=res,
+               summary=(d.get("error") or d.get("reason") or ("分支 " + str(d.get("branch") or "")))[:300],
+               context={**base, "branch": d.get("branch"), "branches": d.get("branches"),
+                        "stat": (d.get("stat") or "")[:300], "by": d.get("by")})
     else:
         ai_log("INFO", ev, tid, summary=json.dumps(d, ensure_ascii=False)[:300], context=base)
 
@@ -1376,6 +1418,215 @@ def _is_shared(p):
         return True
     except ValueError:
         return False
+
+
+# ---------- 任务级 git worktree 隔离（借鉴 Orca：代码类任务各改各的） ----------
+
+def _git(args, cwd=None):
+    """git 一律参数数组调用，绝不 shell=True 拼串。"""
+    try:
+        p = subprocess.run(["git"] + [str(x) for x in args], cwd=str(cwd or BASE),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=WORKTREE_TIMEOUT,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as e:
+        return 1, "", redact(str(e)[:300])
+
+
+def git_repo():
+    rc, out, _ = _git(["rev-parse", "--is-inside-work-tree"], BASE)
+    return rc == 0 and out == "true"
+
+
+def worktree_name(tid, suffix=""):
+    n = re.sub(r"[^A-Za-z0-9_-]", "", str(tid))[:64] or uuid.uuid4().hex[:8]
+    return n + (("-" + re.sub(r"[^a-z0-9]", "", str(suffix).lower())) if suffix else "")
+
+
+def worktree_paths(tid, suffix=""):
+    """路径锁死在 worktree_root 内；返回 (dir, branch)。"""
+    name = worktree_name(tid, suffix)
+    d = (WORKTREE_ROOT / name).resolve()
+    try:
+        d.relative_to(WORKTREE_ROOT)
+    except ValueError:
+        return None, ""
+    return d, "wb/" + name
+
+
+def worktree_create(tid, suffix=""):
+    """git worktree add <dir> -b <branch> <base_ref>；已存在时只在分支匹配才复用。"""
+    d, br = worktree_paths(tid, suffix)
+    if not d:
+        return False, None, "", "worktree 路径越界"
+    if d.exists():
+        rc, cur, err = _git(["-C", str(d), "rev-parse", "--abbrev-ref", "HEAD"])
+        return (rc == 0 and cur == br), d, br, (
+            "" if (rc == 0 and cur == br) else ("目录已存在但分支不符（%s）" % (cur or err or "未知")))
+    WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
+    rc, out, err = _git(["worktree", "add", str(d), "-b", br, WORKTREE_BASE_REF], BASE)
+    if rc != 0:
+        return False, d, br, (err or out or "git worktree add 失败")[:500]
+    return True, d, br, ""
+
+
+def task_worktree(t, slot=None):
+    """取执行槽的 worktree/branch/diff_stat；竞速槽各自一份，普通任务用顶层字段。"""
+    if slot:
+        for s in (t.get("race_slots") or []):
+            if s.get("slot") == slot:
+                return s.get("worktree", ""), s.get("branch", ""), s.get("diff_stat", "")
+        return "", "", ""
+    return t.get("worktree", ""), t.get("branch", ""), t.get("diff_stat", "")
+
+
+def worktree_assign_fields(t, suffix=""):
+    """派单前准备：返回 (写入 STATE_CHANGED 的字段, 错误)。非 code / 开关关 → 空字段。"""
+    if not WORKTREE_ENABLED or t.get("kind") != "code":
+        return {}, ""
+    old = "" if suffix else (t.get("worktree") or "")
+    if old and Path(old).is_dir():
+        return {}, ""                      # 返工 / 重启复用同一 worktree
+    if old and not Path(old).is_dir():
+        return {}, "worktree 目录已不存在（%s），不静默重建，需人工处理" % old
+    if not git_repo():
+        return {}, "当前目录不是 git 仓库，code 任务降级为普通 output/ 流程"
+    ok, d, br, err = worktree_create(t["id"], suffix)
+    if not ok:
+        return {}, err
+    return {"worktree": str(d), "branch": br}, ""
+
+
+def worktree_diff(wt):
+    """只读收集：status --porcelain + diff --stat + 完整 diff（含新文件正文）。"""
+    if not wt or not Path(wt).is_dir():
+        return "", ""
+    _, st, _ = _git(["-C", str(wt), "status", "--porcelain", "--untracked-files=all"])
+    _, ds, _ = _git(["-C", str(wt), "diff", "--stat"])
+    _, full, _ = _git(["-C", str(wt), "diff", "--no-color"])
+    stat = ("[状态]\n" + st + "\n[diff --stat]\n" + ds).strip()
+    for line in st.splitlines():
+        if line.startswith("?? "):
+            p = Path(wt) / line[3:].strip().strip('"')
+            try:
+                if p.is_file() and p.stat().st_size < 200000:
+                    full += "\n--- 新文件 %s ---\n%s" % (
+                        line[3:].strip(), p.read_text(encoding="utf-8", errors="replace")[:20000])
+            except OSError:
+                pass
+    return stat[:4000], full[:200000]
+
+
+def worktree_diff_artifact(t, full, suffix=""):
+    """完整 diff 落盘 output/<brief_id>/<task_id>.diff，走成果白名单。"""
+    rel = "%s/%s.diff" % (t.get("brief_id") or "standalone", worktree_name(t["id"], suffix))
+    ok, _ = tool_write_artifact({"path": rel, "content": clip_utf8(full, ARTIFACT_MAX - 64) or "（无 diff）"})
+    return "output/" + rel if ok else ""
+
+
+def worktree_write(wt, rel, content):
+    """工具层写文件重定向到该任务 worktree；路径锁死，绝不写主工作区。"""
+    rel = str(rel or "").strip().replace("\\", "/")
+    parts = rel.split("/")
+    if (not rel or rel.startswith("/") or ".." in parts or ":" in rel
+            or any(not p or p.startswith(".") for p in parts)):
+        return False, "路径必须是 worktree 内的相对路径"
+    root = Path(wt).resolve()
+    p = (root / "/".join(parts)).resolve()
+    try:
+        p.relative_to(root)
+    except ValueError:
+        return False, "路径越界"
+    if p.suffix.lower() not in CODE_EXT:
+        return False, "不支持的文件后缀：" + p.suffix
+    if len(str(content).encode("utf-8")) > ARTIFACT_MAX:
+        return False, "内容超过 512KB 上限"
+    if not str(content).strip():
+        return False, "content 为空"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(str(content), encoding="utf-8")
+    return True, "worktree 文件：worktrees/%s/%s（%d 字节）" % (root.name, rel, p.stat().st_size)
+
+
+def worktree_review_block(task, slot=None):
+    """审核 prompt 附分支 / diff_stat / diff 前 6000 字与范围检查标准。"""
+    if not WORKTREE_ENABLED or task.get("kind") != "code":
+        return ""
+    wt, br, stat = task_worktree(task, slot)
+    if not wt:
+        return ""
+    suffix = ""
+    rel = "%s/%s.diff" % (task.get("brief_id") or "standalone", worktree_name(task["id"], suffix))
+    p, _ = _artifact_path(rel, must_exist=True)
+    full = p.read_text(encoding="utf-8", errors="replace")[:6000] if p else ""
+    return ("\n【代码改动·worktree 隔离】分支 %s\n%s\n【完整 diff 前 6000 字】\n%s\n"
+            "补充判定标准：改动是否只涉及任务范围、有无无关文件；越界即 REJECT。\n"
+            % (br, stat[:2000], full))
+
+
+def worktree_commit(wt, tid):
+    """人工合并前把 worktree 工作区改动提交到该分支；commit 不是 merge，仍由先生决定合并。"""
+    if not wt or not Path(wt).is_dir():
+        return False, "worktree 目录不存在"
+    _, st, _ = _git(["-C", str(wt), "status", "--porcelain"])
+    if not st:
+        return False, "无新改动"
+    _git(["-C", str(wt), "add", "-A"])
+    rc, out, err = _git(["-C", str(wt), "-c", "user.name=agent-workbench",
+                         "-c", "user.email=workbench@local", "commit", "-m",
+                         "workbench: %s" % tid])
+    return rc == 0, (out or err or "")[:300]
+
+
+def worktree_clean(t, tid, branches, dirs, reason="人工清理"):
+    """git worktree remove --force + git branch -D；逐项记录结果。"""
+    res = []
+    for d in dirs:
+        rc, _, err = _git(["worktree", "remove", "--force", str(d)], BASE)
+        res.append({"dir": str(d), "ok": rc == 0, "error": err[:300]})
+    for br in branches:
+        rc, _, err = _git(["branch", "-D", br], BASE)
+        res.append({"branch": br, "ok": rc == 0, "error": err[:300]})
+    ok = all(x["ok"] for x in res)
+    log_event("WORKTREE_CLEANED", tid, {"result": "OK" if ok else "PARTIAL",
+                                        "by": "human", "reason": reason, "branches": branches, "items": res})
+    return {"ok": ok, "items": res}
+
+
+def worktree_human_action(tid, action):
+    """只能由先生在看板触发；绝不自动 merge、绝不强行解决冲突。"""
+    t = TASKS.get(tid)
+    if not t:
+        return {"error": "task not found"}
+    if t.get("status") != "DONE":
+        return {"error": "仅已完成（DONE）任务可合并 / 清理 worktree"}
+    wt, br, _ = task_worktree(t)
+    branches = ([s.get("branch") for s in (t.get("race_slots") or []) if s.get("branch")]
+                if t.get("race_slots") else ([br] if br else []))
+    dirs = ([s.get("worktree") for s in (t.get("race_slots") or []) if s.get("worktree")]
+            if t.get("race_slots") else ([wt] if wt else []))
+    if not branches:
+        return {"error": "该任务没有 worktree 分支"}
+    if action == "merge":
+        committed, cmsg = worktree_commit(wt or (dirs[0] if dirs else ""), tid)
+        rc, out, err = _git(["merge", "--no-edit", br or branches[0]], BASE)
+        if rc != 0:
+            _git(["merge", "--abort"], BASE)
+            log_event("WORKTREE_MERGED", tid, {"result": "CONFLICT", "branch": br,
+                                               "error": (err or out)[:500], "by": "human",
+                                               "committed": committed})
+            return {"error": "合并冲突，已回滚并停在人工闸门：" + (err or out)[:300]}
+        log_event("WORKTREE_MERGED", tid, {"result": "OK", "branch": br, "by": "human",
+                                           "stat": out[:500], "committed": committed,
+                                           "commit": cmsg[:200]})
+        r = {"ok": True, "branch": br, "stat": out[:500]}
+        if not WORKTREE_KEEP:
+            r["cleaned"] = worktree_clean(t, tid, branches, dirs, "合并后自动清理（worktree_keep_on_done=false）")
+        return r
+    if action == "clean":
+        return worktree_clean(t, tid, branches, dirs)
+    return {"error": "action must be merge or clean"}
 
 
 # ---------- 需求附件：文件（含图片）落盘 / 链接校验 / 上下文注入 ----------
@@ -2042,6 +2293,15 @@ def execute_tool(name, args, tid=None, executor_id=None):
     key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
     readonly = name in ("web_fetch", "web_search", "read_artifact", "list_artifacts",
                         "list_capabilities", "read_skill")
+    # code 任务的工具写入重定向进独立 worktree，主工作区文件不受影响
+    wt_target = None
+    if name == "write_artifact" and tid and WORKTREE_ENABLED:
+        t = TASKS.get(tid) or {}
+        if t.get("kind") == "code":
+            wt, _, _ = task_worktree(t)
+            rel = str(args.get("path") or "").strip().replace("\\", "/")
+            if wt and rel and not rel.startswith(("output/", "shared/", "attachments/")):
+                wt_target = (wt, rel, str(args.get("content", "")))
     cached = False
     if readonly:
         with TOOL_CACHE_LOCK:
@@ -2056,7 +2316,12 @@ def execute_tool(name, args, tid=None, executor_id=None):
             if wait > 0:
                 time.sleep(min(wait, 3.0))
         fn = TOOL_FUNCS.get(name)
-        if not fn:
+        if wt_target:
+            try:
+                ok, text = worktree_write(*wt_target)
+            except Exception as ex:
+                ok, text = False, "工具异常：" + redact(str(ex)[:240])
+        elif not fn:
             ok, text = False, "未知工具：%s（可用：%s）" % (name, ", ".join(TOOL_FUNCS))
         else:
             try:
@@ -2084,7 +2349,7 @@ def execute_tool(name, args, tid=None, executor_id=None):
         post_chat(executor_id or "scheduler", "tool", tid,
                   "%s %s%s：%s" % (name, "成功" if ok else "失败",
                                   "（缓存）" if cached else "", text[:260]), [], role="工具")
-    if ok and name == "write_artifact":
+    if ok and name == "write_artifact" and not wt_target:
         invalidate_lists()
         p, pe = _artifact_path(args.get("path"))
         if p and _is_shared(p):
@@ -2125,7 +2390,7 @@ ARTIFACT_CT = {
     ".txt": "text/plain; charset=utf-8", ".json": "application/json; charset=utf-8",
     ".csv": "text/csv; charset=utf-8", ".svg": "image/svg+xml",
     ".xml": "application/xml; charset=utf-8", ".yaml": "text/plain; charset=utf-8",
-    ".yml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8", ".diff": "text/plain; charset=utf-8",
 }
 
 # 需求附件：图片 / 文本 / PDF，单文件与单次数量都设上限
@@ -2338,8 +2603,9 @@ def review_prompt(task, executor_id, reviewer_id):
         f"【任务要求】{task['description'] or task['title']}{notes_block(task)}\n"
         f"【执行轮次】第 {task['round']} 轮\n"
         f"【执行者产出】\n{task['output'][:12000]}\n"
-        + shared_context_block(task) + "\n\n"
-        + "请严格只输出一个 JSON 对象，不要 Markdown 代码块、不要其他文字：\n"
+        + shared_context_block(task) + "\n"
+        + worktree_review_block(task)
+        + "\n请严格只输出一个 JSON 对象，不要 Markdown 代码块、不要其他文字：\n"
         '{"verdict":"PASS或REJECT","score":0到100的整数,"issues":["具体问题列表"],"summary":"一句话结论"}\n'
         "判定标准：是否真正完成任务、有无明显错误或遗漏、产出是否可交付，以及是否复用了共享资料。有实质问题就 REJECT。"
     )
@@ -2423,10 +2689,16 @@ def do_execute(tid, executor_id, gen=None):
     try:
         if LIVE:
             prompt = (t["description"] or t["title"]) + notes_block(t)
+            wt0, _, _ = task_worktree(t)
+            isolated = bool(WORKTREE_ENABLED and t.get("kind") == "code" and wt0)
+            cwd = Path(wt0) if isolated else agent.get("cwd", BASE)
+            if isolated and TOOLS_ENABLED and CFG.get("backend") == "api":
+                prompt += ("\n【worktree 隔离】本任务在独立 git worktree 里执行：write_artifact 的 path 直接写仓库内相对文件名"
+                           "（如 src/main.py），工作台会重定向进该 worktree；只有要交付成果/共享资料时才写 output/ 或 shared/ 前缀。")
             if TOOLS_ENABLED and CFG.get("backend") == "api":
                 rc, out, err = execute_with_tools(tid, agent, prompt)
             else:
-                rc, out, err = run_agent(agent, prompt + shared_context_block(t, full=True, agent_id=executor_id), agent.get("cwd", BASE))
+                rc, out, err = run_agent(agent, prompt + shared_context_block(t, full=True, agent_id=executor_id), cwd)
             if rc != 0 or not out:
                 if not alive():
                     return
@@ -2454,7 +2726,18 @@ def do_execute(tid, executor_id, gen=None):
         if not alive():
             return
         artifact = auto_artifact(tid, out, t.get("brief_id"), t.get("round", 1)) if (LIVE and out) else ""
-        log_event("EXEC_DONE", tid, {"output": out[:20000], "error": err[-2000:], "artifact": artifact})
+        extra = {}
+        if WORKTREE_ENABLED and t.get("kind") == "code":
+            wt, br, _ = task_worktree(t)
+            if wt:
+                stat, full = worktree_diff(wt)
+                diff_rel = worktree_diff_artifact(t, full)
+                extra["diff_stat"] = stat or "（worktree 内无文件改动）"
+                if diff_rel:
+                    post_chat(executor_id or "scheduler", "pass", tid,
+                              "代码 diff 已落盘：" + diff_rel, [], role="成果")
+        log_event("EXEC_DONE", tid, dict({"output": out[:20000], "error": err[-2000:],
+                                         "artifact": artifact}, **extra))
         ai_log("INFO", "AGENT_EXEC", tid, agent=executor_id, role="executor",
                result="OK", summary=out[:300],
                duration_ms=int((time.perf_counter() - t0) * 1000),
@@ -2577,13 +2860,16 @@ def plan_prompt(text, answer="", bid=""):
         '{"need_clarification": false, "questions": [], "risk_flags": [], '
         '"summary": "一句话拆解说明", "tasks": [{"title": "简短任务名", '
         f'"description": "具体要做什么、交付什么", "assignee": "{ids} 或空", '
-        '"acceptance": "可检查的验收标准", "depends_on": [], "priority": "normal"}]}\n'
+        '"acceptance": "可检查的验收标准", "depends_on": [], "priority": "normal", "kind": ""}]}\n'
         "规则：\n"
         "1. 拆成 1~5 个可由单个 Agent 一次完成并交付文字结果的子任务，不要自己写答案。\n"
         "1b. depends_on 填前面子任务的序号（从 1 开始，如 [1] 表示等第 1 项通过互审后再做）；无依赖填 []。priority 填 critical/high/normal/low。\n"
         "2. 需求有歧义、缺关键参数（目标/范围/格式/口径）或互相矛盾时，need_clarification 设 true，questions 写要问先生的问题，tasks 留空。\n"
         "3. 只要涉及对外发送/公开部署/删除个人文件/花钱/使用私密凭证，就在 risk_flags 里写明具体风险点，请先生确认后再执行。\n"
-        "4. 每个子任务 description 里写清「不要读写无关文件」，acceptance 要可验证。"
+        "4. 每个子任务 description 里写清「不要读写无关文件」，acceptance 要可验证。\n"
+        + ("5. 需要改动仓库源码文件的子任务把 kind 填 \"code\"（工作台会给它独立 worktree 与分支），其余留空。\n"
+           "6. priority=critical 的重要方案/代码任务可把 race 填 true（双跑比选、约 2 倍 token）；其余留空。\n"
+           if WORKTREE_ENABLED or RACE_ENABLED else "")
     )
 
 
@@ -2619,7 +2905,9 @@ def parse_plan(text):
             if pr not in PRIORITY_RANK:
                 pr = "normal"
             tasks.append({"title": title[:120], "description": desc[:3000],
-                          "assignee": assignee, "depends_on": deps, "priority": pr})
+                          "assignee": assignee, "depends_on": deps, "priority": pr,
+                          "kind": "code" if str(x.get("kind") or "").strip().lower() == "code" else "",
+                          "race": bool(x.get("race")) and pr == "critical"})
         qs = [str(q).strip() for q in (obj.get("questions") or []) if str(q).strip()][:6]
         flags = [str(f).strip() for f in (obj.get("risk_flags") or []) if str(f).strip()][:6]
         need = bool(obj.get("need_clarification")) or bool(qs) or bool(flags)
@@ -2751,11 +3039,14 @@ def do_decompose(bid):
         for idx, x in enumerate(plan["tasks"], 1):
             tid = "T-" + datetime.now().strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4].upper()
             deps = [id_map[n] for n in (x.get("depends_on") or []) if n in id_map]
-            log_event("TASK_CREATED", tid, {
-                "title": x["title"], "description": x["description"],
-                "assignee": x.get("assignee"), "brief_id": bid,
-                "deps": deps, "priority": x.get("priority", "normal"),
-            })
+            d = {"title": x["title"], "description": x["description"],
+                 "assignee": x.get("assignee"), "brief_id": bid,
+                 "deps": deps, "priority": x.get("priority", "normal")}
+            if WORKTREE_ENABLED:
+                d["kind"] = x.get("kind", "")
+            if RACE_ENABLED:
+                d["race"] = bool(x.get("race"))
+            log_event("TASK_CREATED", tid, d)
             id_map[idx] = tid
 
 
@@ -2973,8 +3264,20 @@ def run_action(act):
             return None
         if not deps_ready(t):
             return None
+        fields, werr = worktree_assign_fields(t)
+        if werr:
+            if "不是 git 仓库" in werr:
+                runtime_notice("wt-no-repo",
+                               "code 任务《%s》：当前目录不是 git 仓库，worktree 隔离降级为普通 output/ 流程。" %
+                               t.get("title", tid), tid)
+                fields = {}
+            else:
+                change_state(tid, "BLOCKED", gen="", error=werr)
+                hold_brief_for_task(tid)
+                return None
         BUSY[ex] = tid
-        change_state(tid, "ASSIGNED", executor=ex, reviewer=ring_next(ex) or "", gen=gen, error="")
+        change_state(tid, "ASSIGNED", executor=ex, reviewer=ring_next(ex) or "", gen=gen,
+                     error="", **fields)
         return (do_execute, (tid, ex, gen))
     if kind == "review":
         _, tid, ex, rv, gen = act
@@ -3391,6 +3694,11 @@ class Handler(BaseHTTPRequestHandler):
                 CFG["backend"] = "api"
             self._send(200, {"ok": True, "reply": reply, "base": base, "model": model})
             return
+        m = re.match(r"^/api/tasks/([^/]+)/worktree$", path)
+        if m:
+            # git 操作放在调度锁外，避免阻塞看板；事件落盘由 log_event 自行加锁
+            self._send(200, worktree_human_action(m.group(1), str(body.get("action", ""))))
+            return
         if path == "/api/backend":
             b = body.get("backend")
             if b not in ("cli", "api"):
@@ -3512,10 +3820,13 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(400, {"error": "title required"})
                     return
                 tid = "T-" + datetime.now().strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4].upper()
-                log_event("TASK_CREATED", tid, {
-                    "title": title, "description": str(body.get("description", "")).strip(),
-                    "assignee": body.get("assignee") or None,
-                })
+                d = {"title": title, "description": str(body.get("description", "")).strip(),
+                     "assignee": body.get("assignee") or None}
+                if WORKTREE_ENABLED:
+                    d["kind"] = "code" if str(body.get("kind", "")).strip().lower() == "code" else ""
+                if RACE_ENABLED:
+                    d["race"] = bool(body.get("race"))
+                log_event("TASK_CREATED", tid, d)
                 self._send(200, {"ok": True, "task_id": tid})
             elif path == "/api/demo":
                 samples = body.get("tasks") or [

@@ -92,6 +92,8 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
 .arow{display:flex;gap:8px;align-items:center;font-size:11px;padding:5px 0;border-top:1px solid #1b2536;color:var(--muted)}
 .arow b{color:var(--tx);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:56%}
 .arow .pill{flex:none}
+.arowacts{display:flex;gap:5px;margin-left:auto;flex:none}
+.arowacts button{padding:2px 7px;font-size:10px}
 .empty{font-size:12px;color:var(--muted);padding:14px 4px}
 .feedlist div{padding:4px 0;border-bottom:1px solid #1d2738;display:flex;gap:8px}
 .feedlist code{color:var(--blue)}
@@ -395,6 +397,9 @@ function renderCols() {
       <b title="${esc(t.title)}">${esc(t.title)}</b>
       <span>#${esc(t.id.slice(-4))}</span>
       <span>${esc([t.executor, t.reviewer].filter(Boolean).map(agentName).join(" → ") || "-")}</span>
+      ${t.branch ? `<span class="pill" title="${esc(t.worktree || "")}">${esc(t.branch)}</span>` : ""}
+      ${t.diff_stat ? `<span title="${esc(short(t.diff_stat, 200))}">diff</span>` : ""}
+      ${t.branch && t.status === "DONE" ? `<span class="arowacts"><button class="sm" data-wact="merge" data-id="${esc(t.id)}">合并</button><button class="sm" data-wact="clean" data-id="${esc(t.id)}">清理</button></span>` : ""}
     </div>`).join("")}
   </details>`;
 }
@@ -408,12 +413,13 @@ function card(t) {
   const acts = t.status === "BLOCKED" ? `<div class="acts"><button class="green" data-act="approve" data-id="${esc(t.id)}">放行</button><button class="danger" data-act="cancel" data-id="${esc(t.id)}">取消</button></div>` : "";
   return `<div class="tcard ${esc(t.status.toLowerCase())}">
     <div class="ttitle" title="${esc(t.title)}">${esc(t.title)}</div>
-    <div class="tmeta"><span title="${esc(t.id)}">#${esc(t.id.slice(-4))}</span>${flow ? `<span>${esc(flow)}</span>` : ""}<span class="pill">R${t.round}</span></div>
+    <div class="tmeta"><span title="${esc(t.id)}">#${esc(t.id.slice(-4))}</span>${flow ? `<span>${esc(flow)}</span>` : ""}<span class="pill">R${t.round}</span>${t.branch ? `<span class="pill" title="${esc(t.worktree || "")}">${esc(t.branch)}</span>` : ""}${t.race_slots && t.race_slots.length ? '<span class="pill">竞速</span>' : ""}</div>
     ${err}${r}
     <details ${open ? "open" : ""} data-tid="${esc(t.id)}"><summary>详情</summary>
       <div class="pre"><b>要求</b> ${esc(cut(t.description || t.title, 800))}</div>
       <div class="pre"><b>产出</b> ${esc(cut(t.output || "（尚未产出）", 1600))}</div>
       ${t.artifact ? `<div class="pre"><b>成果</b> <a href="/artifacts/${encodeURI(t.artifact)}" target="_blank" style="color:var(--blue)">${esc(t.artifact)}</a></div>` : ""}
+      ${t.branch ? `<div class="pre"><b>worktree</b> ${esc(t.branch)} ｜ <b>diff</b> ${esc(short(t.diff_stat || "无改动", 240))}</div>` : ""}
     </details>
     ${acts}
   </div>`;
@@ -639,6 +645,15 @@ document.getElementById("cols").addEventListener("toggle", e => {
 document.getElementById("archiveBox").addEventListener("toggle", e => {
   if (e.target.id === "archDetails") showArchive = e.target.open;
 }, true);
+document.getElementById("archiveBox").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-wact]");
+  if (!b) return;
+  b.disabled = true;
+  const r = await api(`/api/tasks/${encodeURIComponent(b.dataset.id)}/worktree`, {action: b.dataset.wact});
+  if (r.error) alert(r.error);
+  b.disabled = false;
+  refresh();
+});
 
 document.getElementById("chatForm").addEventListener("submit", async e => {
   e.preventDefault();
