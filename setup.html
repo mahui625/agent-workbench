@@ -125,6 +125,7 @@ summary{cursor:pointer;color:var(--blue);font-weight:600}
     <a href="https://console.volcengine.com/ark" target="_blank">方舟控制台 · 开通模型</a>
   </div>
   <div class="msg" id="doubaoMsg"></div>
+  <p class="sub" id="autoInfo"></p>
   <div id="agentList"></div>
   <div class="tip" style="margin-top:12px">
     🖥️ <strong>连 Key 都不想领？</strong> 豆包桌面版已装在本机：回<a href="/">看板</a>，在群聊里 <code>@豆包</code> 或点「复制给豆包」，到豆包窗口粘贴；在它的回答上点「复制」，回答会自动回灌群聊，署名豆包。零 Key、零注册、零费用，不动客户端登录态。
@@ -182,11 +183,20 @@ summary{cursor:pointer;color:var(--blue);font-weight:600}
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(path, body){
+  const r = await fetch(path, body && {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  return r.json();
+}
 let S = {};
 function show(el, msg, ok){ el.textContent = msg; el.className = "msg " + (ok ? "ok" : "err"); }
+let setupVersion = 0, cliVersion = 0;
 async function load(){
+  const version = ++setupVersion;
+  loadCli();
   try{
-    S = await fetch("/api/setup").then(x=>x.json());
+    const data = await api("/api/setup");
+    if (version !== setupVersion) return;
+    S = data;
     const anyReady = S.configured || Object.values(S.agents || {}).some(a=>a.has_key);
     $("status").textContent = anyReady ? "已配好 · " + S.backend.toUpperCase() : "未配置";
     $("status").className = "badge" + (anyReady ? " ok" : "");
@@ -198,11 +208,13 @@ async function load(){
     $("customWrap").style.display = $("preset").value==="custom" ? "block" : "none";
     renderAgents();
     renderSwitches();
-    loadCli();
-  }catch(e){ $("status").textContent = "服务未连接"; }
+  }catch(e){ if (version === setupVersion) $("status").textContent = "服务未连接"; }
 }
 function renderAgents(){
   const box = $("agentList");
+  $("autoInfo").textContent = (S.backend === "cli" ? "CLI 自行加载原生能力。" :
+    S.auto_skills ? "自动派单按 MCP 服务名、Skill 和空闲情况选人，手动指定优先。每个阶段最多调用 " + S.tool_limit + " 次工具。" : "自动推荐已关闭。") +
+    " 可在任务要求中填写 MCP:blender 或 Skill:目录名。下列 MCP 仅表示已配置。工作台核验交付文件后由其他 Agent 审核，无人可审时保留等待状态。";
   box.innerHTML = Object.entries(S.agents || {}).map(([id,a])=>`
     <div class="agent" data-id="${esc(id)}">
       <div class="top">
@@ -211,6 +223,7 @@ function renderAgents(){
         <span class="badge ${a.ready ? 'ok' : 'custom'}">${a.ready ? '已就绪' : '待接入'}</span>
         ${a.free_tier ? '<span class="badge ok">免费额度</span>' : ''}
         <span class="badge ${a.custom ? 'custom' : 'ok'}">${a.custom ? '已单独配置' : '沿用共用'}</span>
+        <span class="ameta">Skill ${esc(a.skills || 0)} · MCP ${esc((a.mcp || []).join("、") || "未配置")}</span>
         <span class="ameta">模型 <b>${esc(a.model)}</b> · 接口 <b>${esc(a.base)}</b> · Key <b>${a.has_key ? esc(a.key_tail) : '未配'}</b>${a.ready ? '' : ' · <b>' + esc(a.ready_note || '') + '</b>'}</span>
         <span class="acts">
           <button type="button" class="sm" data-act="toggle">单独设置</button>
@@ -266,7 +279,7 @@ $("btnQuota").addEventListener("click", async ()=>{
   const body = {scope:"quota", agent_id:$("qAgent").value,
     quota_url:$("qUrl").value.trim(), quota_ratio_path:$("qRatio").value.trim(),
     quota_remaining_path:$("qRem").value.trim(), quota_total_path:$("qTotal").value.trim()};
-  const r = await fetch("/api/setup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(x=>x.json());
+  const r = await api("/api/setup", body);
   if(r.ok){ show($("qMsg"), "已保存；下次低频轮询生效", true); await load(); }
   else show($("qMsg"), r.error || "保存失败", false);
 });
@@ -279,7 +292,7 @@ $("agentList").addEventListener("click", async e=>{
   const m = card.querySelector(".msg");
   if(act === "clear"){
     btn.disabled = true;
-    const r = await fetch("/api/setup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({scope:"clear_agent",agent_id:id})}).then(x=>x.json());
+    const r = await api("/api/setup", {scope:"clear_agent",agent_id:id});
     btn.disabled = false;
     if(r.ok){ await load(); } else show(m, r.error || "恢复失败", false);
     return;
@@ -290,7 +303,7 @@ $("agentList").addEventListener("click", async e=>{
       model: card.querySelector(".amodel").value.trim(),
       base: card.querySelector(".abase").value.trim(),
       key: card.querySelector(".akey").value.trim()};
-    const r = await fetch("/api/setup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(x=>x.json());
+    const r = await api("/api/setup", body);
     btn.disabled = false; btn.textContent = "保存并连通测试";
     if(r.ok){ show(m, "✅ 已生效，模型回复：「" + r.reply + "」", true); card.querySelector(".akey").value=""; setTimeout(load, 400); }
     else show(m, r.error || "保存失败", false);
@@ -316,19 +329,20 @@ $("f").addEventListener("submit", async e=>{
   e.preventDefault();
   $("btn").disabled = true; $("btn").textContent = "正在连通测试…";
   try{
-    const r = await fetch("/api/setup", {
-      method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({scope:"global", key:$("key").value.trim(), base:$("base").value.trim(), model:$("model").value.trim()})
-    }).then(x=>x.json());
+    const r = await api("/api/setup", {scope:"global", key:$("key").value.trim(),
+      base:$("base").value.trim(), model:$("model").value.trim()});
     if(r.ok){ show($("msg"), "✅ 共用配置已生效！模型回复：「" + r.reply + "」。需要给某个 Agent 单独换模型的话，到下面第 3 步设置～", true); $("key").value=""; await load(); }
     else show($("msg"), r.error || "配置失败", false);
   }catch(err){ show($("msg"), "连接失败：" + err, false); }
   $("btn").disabled = false; $("btn").textContent = "✅ 一键配置并连通测试";
 });
 let CLI = {};
-async function loadCli(){
+async function loadCli(snapshot){
+  const version = ++cliVersion;
   try{
-    CLI = await fetch("/api/cli/status").then(x=>x.json());
+    const data = snapshot || await api("/api/cli/status");
+    if (version !== cliVersion) return;
+    CLI = data;
     $("cliSteps").innerHTML = (CLI.steps||[]).map((s,i)=>`
       <div class="clistep ${s.done?"done":""}">
         <div class="cshead">
@@ -345,15 +359,15 @@ async function loadCli(){
       </div>`).join("");
     const ag = (CLI.agents||[]).map(a=>`${esc(a.name)} ${a.exe_ok?"✓":"路径缺失"}`).join(" · ");
     $("cliNote").textContent = CLI.note + " 当前后端：" + (CLI.backend||"-").toUpperCase() + " · 程序检测：" + ag;
-  }catch(e){ $("cliSteps").textContent = "状态读取失败"; }
+  }catch(e){ if (version === cliVersion) $("cliSteps").textContent = "状态读取失败"; }
 }
 async function confirmStep(key){
-  const r = await fetch("/api/cli/confirm",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key,value:true})}).then(x=>x.json());
+  const r = await api("/api/cli/confirm", {key,value:true});
   show($("cliMsg"), r.ok ? "已记录：" + key : (r.error||"记录失败"), !!r.ok);
-  await load();
+  if (r.ok) await loadCli(r);
 }
 async function switchBackend(b){
-  const r = await fetch("/api/backend",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({backend:b})}).then(x=>x.json());
+  const r = await api("/api/backend", {backend:b});
   let msg = b==="cli" ? "已切到 CLI 后端" : "已切回 API 通道（原 CLI 配置仍留在本机）";
   if(b==="cli" && !r.cli_ready) msg += "；仍有未就绪步骤，未就绪的 Agent 会被闸门拦下并给出引导";
   show($("cliMsg"), msg, !!r.ok);
@@ -369,17 +383,17 @@ $("cliSteps").addEventListener("click", async e=>{
   }
 });
 $("btnLogin").addEventListener("click", async ()=>{
-  const r = await fetch("/api/cli/login",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}).then(x=>x.json());
+  const r = await api("/api/cli/login", {});
   show($("cliMsg"), r.ok ? "已拉起登录终端，在里面输入 /login 完成登录；若窗口没弹出，复制上方命令手动执行" : (r.detail||"拉起失败"), !!r.ok);
 });
 $("btnCli").addEventListener("click", ()=>switchBackend("cli"));
 $("btnApi").addEventListener("click", ()=>switchBackend("api"));
 $("btnTest").addEventListener("click", async ()=>{
-  await fetch("/api/tasks", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
+  await api("/api/tasks", {
     title:"一句话说明环形互审的价值（真实闭环）",
     description:"只用一句不超过40个汉字的话，说明多Agent环形互审为什么比单个Agent自己审自己更可靠。不要读写任何文件，不要调用任何工具，直接输出这一句话即可。"
-  })});
-  await fetch("/api/control", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"resume"})});
+  });
+  await api("/api/control", {action:"resume"});
   location.href = "/";
 });
 load();

@@ -140,7 +140,10 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
 .gate .q{color:#fecaca;white-space:pre-wrap;margin-bottom:8px}
 .gate .acts{display:flex;gap:6px}
 .chatcomposer{display:flex;gap:8px;margin-top:10px;align-items:center}
-.chatcomposer input{flex:1}
+.chatcomposer{flex-wrap:wrap}
+.chatcomposer input{flex:1 1 180px;min-width:0}
+.route{font-size:12px;color:var(--blue);margin:5px 0;overflow-wrap:anywhere}
+#chatResult{font-size:12px;color:var(--muted);margin-top:5px}
 .atbtns{display:flex;gap:5px}
 .atbtns button{padding:5px 9px;font-size:11px}
 @media(max-width:1000px){.grid{grid-template-columns:1fr}.agents{grid-template-columns:1fr}}
@@ -238,7 +241,12 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
   <div class="panel">
     <h2>任务看板 <span class="badge" id="updated">--</span></h2>
     <div class="cols" id="cols"></div>
-    <div id="archiveBox"></div>
+    <div id="archiveBox">
+      <details class="arch" id="archDetails" hidden>
+        <summary id="archSummary"></summary>
+        <div id="archRows"></div>
+      </details>
+    </div>
     <div class="arts" id="sharedBox">
       <div id="sharedList"></div>
       <details class="shadd" id="sharedAdd"><summary>+ 添加资料</summary>
@@ -281,10 +289,12 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
   </div>
   <div class="chatlist" id="chatlist"></div>
   <form class="chatcomposer" id="chatForm">
-    <input id="chatText" placeholder="消息" autocomplete="off">
+    <input id="chatText" placeholder="发送只补充背景，审批请使用卡片" autocomplete="off">
     <div class="atbtns"><button type="button" class="atbtn" data-at="@dsh ">@DSH</button><button type="button" class="atbtn" data-at="@codebuddy ">@WB</button><button type="button" class="atbtn" data-at="@codex ">@CX</button><button type="button" class="atbtn" data-at="@豆包 ">@豆包</button></div>
     <button class="primary" type="submit">发送</button>
+    <button id="dispatchChat" type="submit" title="只 @ 一位 Agent 后创建新任务">@ 派单</button>
   </form>
+  <div id="chatResult" role="status"></div>
 </div>
 
 <div class="refs" id="refs"></div>
@@ -307,6 +317,7 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
 </div>
 
 <script>
+const $ = id => document.getElementById(id);
 const ACTIVE_COLS = [
   ["QUEUED", "排队中"],
   ["ASSIGNED", "执行中"],
@@ -317,15 +328,19 @@ const ACTIVE_COLS = [
 ];
 let state = null;
 let expanded = new Set();
-let showArchive = false;
+let lastTopics = null, archived = [], archivedById = new Map(), doneCount = 0;
+const topic = t => `<option value="${esc(t.id)}">${esc(t.id)} · ${esc(t.title)}</option>`;
+let archiveTopics = "";
+let tasksById = new Map();
+let agentsById = new Map();
 const oneLine = s => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
 const cut = (s, n) => { s = String(s == null ? "" : s); return s.length > n ? s.slice(0, n) + "…" : s; };
 const short = (s, n) => cut(oneLine(s), n);
 
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const KIND_ROLE = {dispatch:"派单",assign:"派单",report:"执行",error:"执行异常",review:"审核",reject:"封驳",pass:"闭环",gate:"闸门",plan:"拆解",brief:"需求",note:"插话",tool:"工具",shared:"共享",attachment:"附件"};
-const agentName = id => (state?.agents || []).find(a => a.id === id)?.name || id || "-";
-const senderName = id => (state?.agents || []).find(a => a.id === id)?.name
+const agentName = id => agentsById.get(id)?.name || id || "-";
+const senderName = id => agentsById.get(id)?.name
   || ({human:"先生",scheduler:"调度器",system:"调度器"}[id]) || id || "-";
 
 async function api(path, body) {
@@ -347,10 +362,10 @@ function quotaNote(id) {
 }
 
 function renderAgents() {
-  const el = document.getElementById("agents");
+  const el = $("agents");
   el.innerHTML = state.agents.map(a => {
     const cur = state.busy[a.id];
-    const t = cur ? state.tasks.find(x => x.id === cur) : null;
+    const t = cur ? tasksById.get(cur) : null;
     const b = cur && cur.startsWith("B-") ? (state.briefs || []).find(x => x.id === cur) : null;
     let st = "空闲", cls = "ast";
     if (!a.ready) { st = a.free_tier && (state.desktop || {}).window_found ? "桌面版群聊中" : "待接入"; cls = "ast wait"; }
@@ -368,16 +383,17 @@ function renderStats() {
   const c = {};
   state.tasks.forEach(t => c[t.status] = (c[t.status] || 0) + 1);
   const bs = state.briefs || [];
-  const items = [["需求单", bs.length], ["已完成", c.DONE || 0], ["执行/审核", (c.ASSIGNED||0)+(c.REVIEWING||0)], ["等待您", (c.BLOCKED || 0) + bs.filter(x => x.status === "NEEDS_HUMAN").length]];
-  document.getElementById("stats").innerHTML = items.map(([k,v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("");
+  const items = [["需求单", bs.length], ["已完成", doneCount], ["执行/审核", (c.ASSIGNED||0)+(c.REVIEWING||0)], ["等待您", (c.BLOCKED || 0) + bs.filter(x => x.status === "NEEDS_HUMAN").length]];
+  $("stats").innerHTML = items.map(([k,v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("");
 }
 
 function renderGate() {
   const bs = (state.briefs || []).filter(b => ["NEEDS_HUMAN", "WAITING_HUMAN"].includes(b.status));
-  const hint = document.getElementById("chatHint");
+  const hint = $("chatHint");
   hint.className = "chathint" + (bs.length ? " waiting" : "");
-  hint.textContent = bs.length ? `等待确认 ${bs.length} · 群内回复继续` : "";
-  document.getElementById("gateBox").innerHTML = bs.map(b => {
+  hint.textContent = bs.length ? `等待确认 ${bs.length} · 请在对应卡片处理` : "";
+  $("dispatchChat").hidden = !state.at_dispatch_enabled;
+  $("gateBox").innerHTML = bs.map(b => {
     const qs = (b.questions || []).concat(b.risk_flags || []).join("\n");
     return `<div class="gate">
       <h4>等待确认 · ${esc(b.id)}${b.gate_type ? " · " + esc(b.gate_type) : ""}</h4>
@@ -385,6 +401,7 @@ function renderGate() {
       ${qs ? `<div class="q" style="margin-top:6px">${esc(cut(qs, 220))}</div>` : ""}
       ${b.reason ? `<div class="q" style="margin-top:6px">${esc(short(b.reason, 90))}</div>` : ""}
       <div class="acts">
+        ${b.status === "NEEDS_HUMAN" ? `<button class="green" data-gact="answer" data-id="${esc(b.id)}">${b.risk_flags?.length ? "核对授权" : "答复需求"}</button>` : "<span>请核对阻塞的子任务</span>"}
         <button class="danger" data-gact="cancel" data-id="${esc(b.id)}">取消需求</button>
       </div>
     </div>`;
@@ -394,15 +411,24 @@ function renderGate() {
 function renderCols() {
   const groups = ACTIVE_COLS.map(([key, label]) => [label, state.tasks.filter(t => t.status === key)])
                            .filter(([, ts]) => ts.length);
-  document.getElementById("cols").innerHTML = groups.length
+  $("cols").innerHTML = groups.length
     ? groups.map(([label, ts]) => `<div class="col"><h3><span>${label}</span><span>${ts.length}</span></h3>` +
         ts.map(t => card(t)).join("") + `</div>`).join("")
     : `<div class="empty">无在途任务</div>`;
-  const hist = state.tasks.filter(t => t.status === "DONE" || t.status === "CANCELLED");
-  const done = hist.filter(t => t.status === "DONE").length;
-  document.getElementById("archiveBox").innerHTML = `<details class="arch" id="archDetails" ${showArchive ? "open" : ""}>
-    <summary>历史归档 ${hist.length} · 完成 ${done} / 取消 ${hist.length - done}${showArchive ? " ▾" : " ▸"}</summary>
-    ${hist.slice().reverse().map(t => `<div class="arow" title="${esc(t.id)}">
+}
+
+function renderArchive() {
+  const details = $("archDetails");
+  const rows = $("archRows");
+  const hist = archived, done = doneCount;
+  details.hidden = false;
+  $("archSummary").textContent =
+    `历史归档 ${hist.length} · 完成 ${done} / 取消 ${hist.length - done}${details.open ? " ▾" : " ▸"}`;
+  if (!details.open) {
+    if (rows.firstChild) rows.replaceChildren();
+    return;
+  }
+  rows.innerHTML = hist.slice().reverse().map(t => `<div class="arow" title="${esc(t.id)}">
       <span class="pill">${t.status === "DONE" ? "完成" : "取消"}</span>
       <b title="${esc(t.title)}">${esc(t.title)}</b>
       <span>#${esc(t.id.slice(-4))}</span>
@@ -410,9 +436,11 @@ function renderCols() {
       ${t.branch ? `<span class="pill" title="${esc(t.worktree || "")}">${esc(t.branch)}</span>` : ""}
       ${t.race_winner ? `<span class="pill">竞速胜 ${esc(t.race_winner)}</span>` : ""}
       ${t.diff_stat ? `<span title="${esc(short(t.diff_stat, 200))}">diff</span>` : ""}
+      ${t.dispatch_reason ? `<span title="${esc(t.dispatch_reason)}">${esc(short(t.dispatch_reason, 36))}</span>` : ""}
+      ${t.review?.reviewer ? `<span title="${esc(t.review.summary)}">审核 · ${esc(agentName(t.review.reviewer))} ${esc(t.review.verdict)}</span>` : ""}
+      ${t.checks?.length ? `<span title="${esc(t.checks.map(c => c.path).join("\n"))}">文件核验 ${t.checks.length}</span>` : ""}
       ${t.branch && t.status === "DONE" ? `<span class="arowacts"><button class="sm" data-wact="merge" data-id="${esc(t.id)}">合并</button><button class="sm" data-wact="clean" data-id="${esc(t.id)}">清理</button></span>` : ""}
-    </div>`).join("")}
-  </details>`;
+    </div>`).join("");
 }
 
 function card(t) {
@@ -421,12 +449,16 @@ function card(t) {
   const flow = [t.executor, t.reviewer].filter(Boolean).map(agentName).join(" → ");
   const r = rv ? `<div class="verdict ${esc(rv.verdict)}" title="${esc(cut(oneLine(rv.summary), 200))}"><b>${esc(rv.verdict)}</b>${rv.score != null ? " " + esc(rv.score) : ""} · ${esc(short(rv.summary, 52))}</div>` : "";
   const err = t.error ? `<div class="verdict REJECT" title="${esc(cut(oneLine(t.error), 200))}">${esc(short(t.error, 70))}</div>` : "";
-  const acts = t.status === "BLOCKED" ? `<div class="acts"><button class="green" data-act="approve" data-id="${esc(t.id)}">放行</button><button class="danger" data-act="cancel" data-id="${esc(t.id)}">取消</button></div>` : "";
+  const acts = t.status === "BLOCKED" ? `<div class="acts"><button class="green" data-act="approve" data-id="${esc(t.id)}">${t.approval_required ? "授权执行" : "人工验收通过"}</button><button class="danger" data-act="cancel" data-id="${esc(t.id)}">取消</button></div>` : "";
   return `<div class="tcard ${esc(t.status.toLowerCase())}">
     <div class="ttitle" title="${esc(t.title)}">${esc(t.title)}</div>
     <div class="tmeta"><span title="${esc(t.id)}">#${esc(t.id.slice(-4))}</span>${flow ? `<span>${esc(flow)}</span>` : ""}<span class="pill">R${t.round}</span>${t.branch ? `<span class="pill" title="${esc(t.worktree || "")}">${esc(t.branch)}</span>` : ""}${t.race_slots && t.race_slots.length ? '<span class="pill">竞速</span>' : ""}</div>
+    ${t.dispatch_reason ? `<div class="route">派单 · ${esc(t.dispatch_reason)}</div>` : ""}
     ${err}${r}
     <details ${open ? "open" : ""} data-tid="${esc(t.id)}"><summary>详情</summary>
+      ${(t.race && t.race_slots?.length ? t.race_slots : [t]).map(s => [
+        ...(s.trace || []), ...(s.checks || []).map(c => c.path + " · " + c.size + " B · SHA-256 " + c.sha256)
+      ].map(line => `<div class="pre">${esc(s.slot || "")} ${esc(line)}</div>`).join("")).join("")}
       <div class="pre"><b>要求</b> ${esc(cut(t.description || t.title, 800))}</div>
       <div class="pre"><b>产出</b> ${esc(cut(t.output || "（尚未产出）", 1600))}</div>
       ${t.artifact ? `<div class="pre"><b>成果</b> <a href="/artifacts/${encodeURI(t.artifact)}" target="_blank" style="color:var(--blue)">${esc(t.artifact)}</a></div>` : ""}
@@ -440,16 +472,16 @@ function card(t) {
 }
 
 function renderFeed() {
-  document.getElementById("feedCount").textContent = state.events.length;
+  $("feedCount").textContent = state.events.length;
   const evs = state.events.slice().reverse().slice(0, 60);
-  document.getElementById("feed").innerHTML = evs.map(e =>
+  $("feed").innerHTML = evs.map(e =>
     `<div><span class="ts">${esc(e.ts.slice(11,19))}</span><code>${esc(e.event)}</code><span>${esc(e.task_id)} ${esc(e.data.status || e.data.verdict || e.data.error || "")}</span></div>`
   ).join("");
 }
 
 function renderShared() {
   const files = state.shared || [];
-  document.getElementById("sharedList").innerHTML =
+  $("sharedList").innerHTML =
     `<h3>共享资料 <span class="badge">${files.length}</span></h3>` +
     (files.length ? files.slice(0, 20).map(f =>
       `<div class="artrow"><a href="/artifacts/${encodeURI(f.path)}" target="_blank" title="${esc(f.preview)}">${esc(f.name)}</a>` +
@@ -459,7 +491,7 @@ function renderShared() {
 }
 
 function renderArtifacts() {
-  const box = document.getElementById("arts");
+  const box = $("arts");
   const arts = (state.artifacts || []).filter(a => a.scope !== "shared");
   if (!arts.length) { box.innerHTML = ""; return; }
   box.innerHTML = `<h3>成果 <span class="badge">${arts.length}</span></h3>` +
@@ -473,7 +505,7 @@ function renderArtifacts() {
 }
 
 function renderAttachments() {
-  const box = document.getElementById("attachBox");
+  const box = $("attachBox");
   const rows = state.attachments || [];
   const links = (state.briefs || []).flatMap(b => (b.links || []).map(u => ({u, bid: b.id})));
   if (!rows.length && !links.length) { box.innerHTML = ""; return; }
@@ -493,26 +525,30 @@ function renderAttachments() {
 
 function renderChat() {
   const msgs = state.messages || [];
-  const sel = document.getElementById("chatFilter");
+  const sel = $("chatFilter");
   const cur = sel.value;
   const opts = ['<option value="">全部话题</option>']
     .concat((state.briefs || []).map(b => `<option value="${esc(b.id)}">${esc(b.id)} · 需求：${esc((b.text || '').slice(0, 22))}</option>`))
-    .concat(state.tasks.map(t => `<option value="${esc(t.id)}">${esc(t.id)} · ${esc(t.title)}</option>`));
-  if (sel.innerHTML !== opts.join("")) sel.innerHTML = opts.join("");
-  sel.value = cur;
-  document.getElementById("chatCount").textContent = msgs.length + " 条";
-  const list = document.getElementById("chatlist");
+    .concat(state.tasks.map(topic));
+  const topics = opts.join("");
+  if (lastTopics !== topics) {
+    sel.innerHTML = topics + archiveTopics;
+    sel.value = cur;
+    lastTopics = topics;
+  }
+  $("chatCount").textContent = msgs.length + " 条";
+  const list = $("chatlist");
   const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
   const shown = sel.value ? msgs.filter(m => m.task_id === sel.value) : msgs;
   list.innerHTML = shown.map(m => {
-    const a = state.agents.find(x => x.id === m.from) || state.agents.find(x => x.id === m.actor);
+    const a = agentsById.get(m.from) || agentsById.get(m.actor);
     const human = m.from === "human" || m.actor === "human";
     const av = a ? a.badge : (human ? "先生" : "调度");
     const who = a ? a.name : (human ? "先生" : "调度器");
     const color = a ? a.color : "";
     const role = m.role || KIND_ROLE[m.kind] || "";
     const cls = (m.from === "system" || m.from === "scheduler") ? "scheduler" : esc(m.from);
-    const t = state.tasks.find(x => x.id === m.task_id);
+    const t = tasksById.get(m.task_id) || archivedById.get(m.task_id);
     const tag = t ? t.id + " · " + t.title : (m.task_id || "");
     return `<div class="msg ${cls} kind-${esc(m.kind)}">
       <div class="mav" style="${color ? 'background:' + esc(color) + ';color:#0b0f17' : ''}" title="${esc(who)}">${esc(av)}</div>
@@ -524,49 +560,78 @@ function renderChat() {
 
 function renderDesktop() {
   const d = state.desktop || {};
-  const w = document.getElementById("dbWindow");
+  const w = $("dbWindow");
   if (!w) return;
   w.textContent = d.window_found
     ? (d.waiting ? "窗口就绪 · 等回答 " + (d.waiting_sec || 0) + "s" : "窗口就绪")
     : "未找到豆包窗口";
   w.className = "dbstate" + (d.window_found ? "" : " off");
-  document.getElementById("dbCapture").checked = !!d.auto_capture;
-  document.getElementById("dbAutoSend").checked = !!d.auto_send;
-  document.getElementById("dbMsg").textContent = d.last_error ||
+  $("dbCapture").checked = !!d.auto_capture;
+  $("dbAutoSend").checked = !!d.auto_send;
+  $("dbMsg").textContent = d.last_error ||
     (d.waiting ? "在豆包里点「复制」，回答自动进群聊" : (d.last_reply ? "最近回答已回灌" : ""));
 }
 
 function render() {
-  const mode = document.getElementById("mode");
+  tasksById = new Map(state.tasks.map(t => [t.id, t]));
+  agentsById = new Map(state.agents.map(a => [a.id, a]));
+  const mode = $("mode");
   mode.textContent = state.live
     ? (state.backend === "api" ? "LIVE" : "LIVE · CLI")
     : "DRY-RUN";
   mode.className = "badge " + (state.live ? "live" : "dry");
-  const ac = document.getElementById("autoClose");
+  const ac = $("autoClose");
   if (ac && document.activeElement !== ac) ac.checked = !!state.auto_close;
-  const ctrl = document.getElementById("btnCtrl");
+  const ctrl = $("btnCtrl");
   ctrl.textContent = state.paused ? "开始派单" : "暂停派单";
   ctrl.className = state.paused ? "primary" : "";
-  document.getElementById("updated").textContent = new Date().toLocaleTimeString("zh-CN", {hour12:false});
-  const ao = document.getElementById("advOpts");
+  $("updated").textContent = new Date().toLocaleTimeString("zh-CN", {hour12:false});
+  const ao = $("advOpts");
   if (ao) ao.style.display = (state.worktree_enabled || state.race_enabled) ? "block" : "none";
   renderAgents(); renderStats(); renderGate(); renderCols(); renderFeed(); renderChat(); renderDesktop(); renderShared(); renderArtifacts(); renderAttachments();
 }
 
+let refreshing = false, refreshPending = false;
 async function refresh() {
+  if (refreshing) {
+    refreshPending = true;
+    return;
+  }
+  refreshing = true;
   try {
-    const since = state && state.stamp ? "?since=" + encodeURIComponent(state.stamp) : "";
-    const d = await api("/api/state" + since);
-    if (!d.unchanged) { state = d; render(); }
+    const q = new URLSearchParams({view:"board", since:state?.stamp || "", archive:state?.archiveVersion || ""});
+    const d = await api("/api/state?" + q);
+    if (d.unchanged) return;
+    if (!d.archiveVersion) {
+      d.archive = d.tasks.filter(t => ["DONE","CANCELLED"].includes(t.status));
+      d.tasks = d.tasks.filter(t => !["DONE","CANCELLED"].includes(t.status));
+    }
+    state = d;
+    if (d.archive) {
+      archived = d.archive;
+      archivedById = new Map(archived.map(t => [t.id, t]));
+      archiveTopics = archived.map(topic).join("");
+      doneCount = archived.reduce((n, t) => n + (t.status === "DONE"), 0);
+      lastTopics = null;
+    }
+    render();
+    if (d.archive) renderArchive();
   } catch (e) { console.warn(e); }
+  finally {
+    refreshing = false;
+    if (refreshPending) {
+      refreshPending = false;
+      refresh();
+    }
+  }
 }
 
 let briefFiles = [], briefLinks = [];
-const bmsg = (msg, ok) => { const e = document.getElementById("briefMsg"); e.textContent = msg; e.className = "bmsg " + (ok ? "ok" : "err"); };
+const bmsg = (msg, ok) => { const e = $("briefMsg"); e.textContent = msg; e.className = "bmsg " + (ok ? "ok" : "err"); };
 function renderChips() {
-  document.getElementById("fileChips").innerHTML = briefFiles.map((f, i) =>
+  $("fileChips").innerHTML = briefFiles.map((f, i) =>
     `<span class="chip">${esc(cut(f.name, 28))} · ${(f.size / 1024).toFixed(0)}KB <b data-fi="${i}" title="移除">×</b></span>`).join("");
-  document.getElementById("linkChips").innerHTML = briefLinks.map((u, i) =>
+  $("linkChips").innerHTML = briefLinks.map((u, i) =>
     `<span class="chip">${esc(cut(u, 46))} <b data-li="${i}" title="移除">×</b></span>`).join("");
 }
 function fileToB64(f) {
@@ -578,36 +643,36 @@ function fileToB64(f) {
   });
 }
 function addLink() {
-  const el = document.getElementById("briefLink"), u = el.value.trim();
+  const el = $("briefLink"), u = el.value.trim();
   if (!u) return;
   if (!/^https?:\/\//i.test(u)) { bmsg("链接需以 http:// 或 https:// 开头", false); return; }
   if (briefLinks.length >= 10) { bmsg("最多 10 条链接", false); return; }
   if (!briefLinks.includes(u)) briefLinks.push(u);
   el.value = ""; renderChips(); bmsg("已加入链接：" + cut(u, 50), true);
 }
-document.getElementById("briefFiles").addEventListener("change", e => {
+$("briefFiles").addEventListener("change", e => {
   const all = Array.from(e.target.files || []);
   briefFiles = all.slice(0, 5);
   if (all.length > 5) bmsg("最多 5 个附件，已取前 5 个", false);
   renderChips();
 });
-document.getElementById("fileChips").addEventListener("click", e => {
+$("fileChips").addEventListener("click", e => {
   const i = e.target.dataset.fi;
   if (i !== undefined) { briefFiles.splice(+i, 1); renderChips(); }
 });
-document.getElementById("linkChips").addEventListener("click", e => {
+$("linkChips").addEventListener("click", e => {
   const i = e.target.dataset.li;
   if (i !== undefined) { briefLinks.splice(+i, 1); renderChips(); }
 });
-document.getElementById("btnAddLink").addEventListener("click", addLink);
-document.getElementById("briefLink").addEventListener("keydown", e => {
+$("btnAddLink").addEventListener("click", addLink);
+$("briefLink").addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); addLink(); }
 });
-document.getElementById("briefForm").addEventListener("submit", async e => {
+$("briefForm").addEventListener("submit", async e => {
   e.preventDefault();
-  const el = document.getElementById("briefText"), text = el.value.trim();
+  const el = $("briefText"), text = el.value.trim();
   if (!text) return;
-  const btn = document.getElementById("briefSubmit");
+  const btn = $("briefSubmit");
   btn.disabled = true; btn.textContent = "提交中…";
   try {
     const attachments = [];
@@ -616,7 +681,7 @@ document.getElementById("briefForm").addEventListener("submit", async e => {
     if (!r.ok) bmsg(r.error || "提交失败", false);
     else {
       el.value = ""; briefFiles = []; briefLinks = [];
-      document.getElementById("briefFiles").value = "";
+      $("briefFiles").value = "";
       renderChips();
       bmsg("需求已提交 " + r.brief_id + " · 附件 " + (r.attachments || []).length +
            " 份 · 链接 " + (r.links || []).length + " 条", true);
@@ -625,48 +690,62 @@ document.getElementById("briefForm").addEventListener("submit", async e => {
   } catch (err) { bmsg("提交失败：" + err, false); }
   btn.disabled = false; btn.textContent = "提交需求";
 });
-document.getElementById("gateBox").addEventListener("click", async e => {
+$("gateBox").addEventListener("click", async e => {
   const b = e.target.closest("button[data-gact]");
   if (!b) return;
   const id = b.dataset.id, act = b.dataset.gact;
-  if (act === "cancel") await api(`/api/briefs/${encodeURIComponent(id)}/cancel`, {});
+  const brief = state.briefs.find(item => item.id === id);
+  if (!brief) return;
+  const data = {version:brief.updated_at};
+  if (act === "answer") {
+    const questions = [...(brief.questions || []), ...(brief.risk_flags || [])].join("\n");
+    data.answer = prompt(`${id}\n${brief.text}\n${questions}\n请填写具体答复或授权范围，提交后将重新拆解。`)?.trim();
+    if (!data.answer) return;
+    if (brief.risk_flags?.length && !confirm(`确认授权此需求继续拆解？\n${id}\n${data.answer}`)) return;
+  } else if (!confirm(`取消需求 ${id} 及其全部未完成子任务？`)) return;
+  const r = await api(`/api/briefs/${encodeURIComponent(id)}/${act}`, data);
+  if (r.error) alert(r.error);
   refresh();
 });
 
-document.getElementById("form").addEventListener("submit", async e => {
+$("form").addEventListener("submit", async e => {
   e.preventDefault();
-  const title = document.getElementById("title").value.trim();
-  const description = document.getElementById("desc").value.trim();
-  const assignee = document.getElementById("assignee").value || null;
+  const title = $("title").value.trim();
+  const description = $("desc").value.trim();
+  const assignee = $("assignee").value || null;
   if (!title) return;
   const body = {title, description, assignee};
-  if (state.worktree_enabled && document.getElementById("optCode").checked) body.kind = "code";
-  if (state.race_enabled && document.getElementById("optRace").checked) body.race = true;
-  await api("/api/tasks", body);
-  document.getElementById("title").value = "";
-  document.getElementById("desc").value = "";
-  document.getElementById("optCode").checked = false;
-  document.getElementById("optRace").checked = false;
+  if (state.worktree_enabled && $("optCode").checked) body.kind = "code";
+  if (state.race_enabled && $("optRace").checked) body.race = true;
+  const r = await api("/api/tasks", body);
+  if (r.error) return alert(r.error);
+  $("title").value = "";
+  $("desc").value = "";
+  $("optCode").checked = false;
+  $("optRace").checked = false;
   refresh();
 });
 
-document.getElementById("btnDemo").addEventListener("click", () => api("/api/demo", {}).then(refresh));
-document.getElementById("btnCtrl").addEventListener("click", () => api("/api/control", {action: state.paused ? "resume" : "pause"}).then(refresh));
-document.getElementById("cols").addEventListener("click", async e => {
+$("btnDemo").addEventListener("click", () => api("/api/demo", {}).then(refresh));
+$("btnCtrl").addEventListener("click", () => api("/api/control", {action: state.paused ? "resume" : "pause"}).then(refresh));
+$("cols").addEventListener("click", async e => {
   const b = e.target.closest("button[data-act]");
   if (!b) return;
-  await api(`/api/tasks/${encodeURIComponent(b.dataset.id)}/${b.dataset.act}`, {});
+  const t = tasksById.get(b.dataset.id);
+  if (!t || !confirm(`${b.textContent}？\n${t.id} · ${t.title}\n${t.description || ""}\n${t.error || ""}`)) return;
+  const r = await api(`/api/tasks/${encodeURIComponent(t.id)}/${b.dataset.act}`, {version:t.updated_at});
+  if (r.error) alert(r.error);
   refresh();
 });
-document.getElementById("cols").addEventListener("toggle", e => {
+$("cols").addEventListener("toggle", e => {
   if (e.target.tagName !== "DETAILS") return;
   const id = e.target.dataset.tid;
   if (e.target.open) expanded.add(id); else expanded.delete(id);
 }, true);
-document.getElementById("archiveBox").addEventListener("toggle", e => {
-  if (e.target.id === "archDetails") showArchive = e.target.open;
+$("archiveBox").addEventListener("toggle", e => {
+  if (e.target.id === "archDetails" && state) renderArchive();
 }, true);
-document.getElementById("archiveBox").addEventListener("click", async e => {
+$("archiveBox").addEventListener("click", async e => {
   const b = e.target.closest("button[data-wact]");
   if (!b) return;
   b.disabled = true;
@@ -676,75 +755,71 @@ document.getElementById("archiveBox").addEventListener("click", async e => {
   refresh();
 });
 
-document.getElementById("chatForm").addEventListener("submit", async e => {
+$("chatForm").addEventListener("submit", async e => {
   e.preventDefault();
-  const el = document.getElementById("chatText");
+  const el = $("chatText");
   const text = el.value.trim();
   if (!text) return;
-  const r = await api("/api/chat", {text});
+  const dispatch = e.submitter === $("dispatchChat");
+  const r = await api("/api/chat", {text, dispatch, task_id:$("chatFilter").value || "GLOBAL"});
+  if (r.error) { $("chatResult").textContent = r.error; return; }
   el.value = "";
-  document.getElementById("chatFilter").value = "";
-  if (r.desktop && r.desktop.bridged) {
-    document.getElementById("dbMsg").textContent = r.desktop.sent
-      ? "已发到豆包桌面版，等它回答" : "已复制给豆包，去桌面版粘贴；回答点复制后自动回群聊";
-  }
-  if (r.dispatch) {
-    document.getElementById("dbMsg").textContent = r.dispatch.duplicate
-      ? "同题任务已在途：" + r.dispatch.task_id
-      : "已点名派单 → " + r.dispatch.assignee + "（" + r.dispatch.task_id + "）";
-  }
+  const d = r.dispatch;
+  $("chatResult").textContent = d
+    ? (d.duplicate ? "任务已在队列 " : d.approval_required ? "待授权 " : "已加入队列 ") + d.assignee + " · " + d.task_id
+    : "已发送至 " + (r.task_id === "GLOBAL" ? "全部话题" : r.task_id);
   refresh();
 });
 document.querySelectorAll(".atbtn").forEach(b => b.addEventListener("click", () => {
-  const el = document.getElementById("chatText");
+  const el = $("chatText");
   el.value += b.dataset.at;
   el.focus();
 }));
-document.getElementById("chatFilter").addEventListener("change", renderChat);
+$("chatFilter").addEventListener("change", renderChat);
 
 async function dbPost(tail, body) {
   try {
     const r = await api("/api/doubao/desktop/" + tail, body || {});
-    document.getElementById("dbMsg").textContent = r.error || (
+    $("dbMsg").textContent = r.error || (
       r.sent ? "已发到豆包，等回答" :
       tail === "send" ? "已复制到剪贴板，去豆包粘贴" :
       tail === "answer" ? "已回灌群聊" :
       tail === "cancel" ? "已取消等待" : "设置已保存");
     refresh();
   } catch (e) {
-    document.getElementById("dbMsg").textContent = "桥接请求失败：" + e;
+    $("dbMsg").textContent = "桥接请求失败：" + e;
   }
 }
-document.getElementById("dbCapture").addEventListener("change", e => dbPost("toggle", {auto_capture: e.target.checked}));
-document.getElementById("dbAutoSend").addEventListener("change", e => dbPost("toggle", {auto_send: e.target.checked}));
-document.getElementById("dbCopy").addEventListener("click", () => dbPost("send", {mode: "copy"}));
-document.getElementById("dbSend").addEventListener("click", () => dbPost("send", {mode: "send"}));
-document.getElementById("dbIngest").addEventListener("click", () => {
-  const t = document.getElementById("dbAnswer");
-  if (!t.value.trim()) { document.getElementById("dbMsg").textContent = "先把豆包回答粘贴到左边输入框"; return; }
+$("dbCapture").addEventListener("change", e => dbPost("toggle", {auto_capture: e.target.checked}));
+$("dbAutoSend").addEventListener("change", e => dbPost("toggle", {auto_send: e.target.checked}));
+$("dbCopy").addEventListener("click", () => dbPost("send", {mode: "copy"}));
+$("dbSend").addEventListener("click", () => dbPost("send", {mode: "send"}));
+$("dbIngest").addEventListener("click", () => {
+  const t = $("dbAnswer");
+  if (!t.value.trim()) { $("dbMsg").textContent = "先把豆包回答粘贴到左边输入框"; return; }
   dbPost("answer", {text: t.value.trim()});
   t.value = "";
 });
 
-document.getElementById("sharedForm").addEventListener("submit", async e => {
+$("sharedForm").addEventListener("submit", async e => {
   e.preventDefault();
-  const n = document.getElementById("sharedName"), c = document.getElementById("sharedContent");
+  const n = $("sharedName"), c = $("sharedContent");
   const r = await api("/api/shared", {path: n.value.trim(), content: c.value});
   if (r.error) { alert(r.error); return; }
   n.value = ""; c.value = "";
-  document.getElementById("sharedAdd").open = false;
+  $("sharedAdd").open = false;
   refresh();
 });
-document.getElementById("ctxAdd").addEventListener("toggle", async e => {
+$("ctxAdd").addEventListener("toggle", async e => {
   if (!e.target.open) return;
   const d = await api("/api/shared");
-  document.getElementById("ctxBox").textContent = d.context || "（暂无共享上下文）";
+  $("ctxBox").textContent = d.context || "（暂无共享上下文）";
 });
 
 refresh().then(() => {
-  const sel = document.getElementById("assignee");
+  const sel = $("assignee");
   state.agents.forEach(a => sel.add(new Option(a.name, a.id)));
-  document.getElementById("refs").innerHTML = "<details><summary>参考架构</summary>" + state.references.map(u => {
+  $("refs").innerHTML = "<details><summary>参考架构</summary>" + state.references.map(u => {
     const m = u.match(/^(https:\/\/github\.com\/[^ ]+)/);
     return m ? `<a href="${esc(m[1])}" target="_blank">${esc(u.split(" ")[0])}</a> ${esc(u.slice(m[1].length))}` : esc(u);
   }).join("<br>") + "</details>";
@@ -752,14 +827,14 @@ refresh().then(() => {
 let logRows = [];
 async function loadLogs(){
   const q = new URLSearchParams({limit:"300"});
-  const lv = document.getElementById("logLevel").value;
-  const tid = document.getElementById("logTask").value;
+  const lv = $("logLevel").value;
+  const tid = $("logTask").value;
   if(lv) q.set("level", lv);
   if(tid) q.set("task_id", tid);
   const d = await fetch("/api/logs?" + q).then(r => r.json());
   logRows = d.logs || [];
-  document.getElementById("logCount").textContent = d.count + " 条";
-  const body = document.getElementById("logBody");
+  $("logCount").textContent = d.count + " 条";
+  const body = $("logBody");
   body.innerHTML = logRows.length ? logRows.map(r => `
     <div class="lrow">
       <span class="ts">${esc(String(r.ts || "").slice(11,23))}</span>
@@ -769,28 +844,27 @@ async function loadLogs(){
       <span class="du">${r.duration_ms != null ? esc(r.duration_ms) + "ms" : ""}</span>
     </div>`).join("") : "暂无日志";
 }
-document.getElementById("btnLogs").addEventListener("click", () => {
-  const sel = document.getElementById("logTask");
-  sel.innerHTML = '<option value="">全部任务</option>' + state.tasks.map(t =>
-    `<option value="${esc(t.id)}">${esc(t.id)} · ${esc(t.title)}</option>`).join("");
-  document.getElementById("logModal").classList.add("open");
+$("btnLogs").addEventListener("click", () => {
+  const sel = $("logTask");
+  sel.innerHTML = '<option value="">全部任务</option>' + state.tasks.map(topic).join("") + archiveTopics;
+  $("logModal").classList.add("open");
   loadLogs();
 });
-document.getElementById("btnCloseLogs").addEventListener("click", () =>
-  document.getElementById("logModal").classList.remove("open"));
-document.getElementById("logModal").addEventListener("click", e => {
+$("btnCloseLogs").addEventListener("click", () =>
+  $("logModal").classList.remove("open"));
+$("logModal").addEventListener("click", e => {
   if(e.target.id === "logModal") e.target.classList.remove("open");
 });
-document.getElementById("logLevel").addEventListener("change", loadLogs);
-document.getElementById("logTask").addEventListener("change", loadLogs);
-document.getElementById("btnCopyLogs").addEventListener("click", async () => {
+$("logLevel").addEventListener("change", loadLogs);
+$("logTask").addEventListener("change", loadLogs);
+$("btnCopyLogs").addEventListener("click", async () => {
   const txt = logRows.map(r => JSON.stringify(r)).join("\n");
   try{ await navigator.clipboard.writeText(txt); alert("已复制 " + logRows.length + " 条 JSONL 日志，可直接粘贴给 AI 分析"); }
   catch(e){ alert("复制失败，请用「下载完整日志」"); }
 });
-setInterval(refresh, 2500);
+setInterval(() => { if (!refreshing) refresh(); }, 2500);
 
-document.getElementById("autoClose").addEventListener("change", e =>
+$("autoClose").addEventListener("change", e =>
   api("/api/browser/auto_close", {enabled: e.target.checked}).then(refresh));
 
 (function () {
