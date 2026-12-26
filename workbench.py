@@ -519,6 +519,11 @@ AGENT_PRESETS = [
                ["aider", "--yes-always", "--message"], note="aider --message"),
     _mk_preset("goose", "Goose", "GO", "#e879f9", ["goose"], ["goose", "run", "-t"],
                note="goose run -t"),
+    _mk_preset("doubao-cli", "豆包 CLI", "DB", "#3b82f6", ["doubao"],
+               ["doubao", "--permission-mode", "always_allow", "-p"],
+               prompt_via="stdin_arg", stdin_flag="-",
+               note="豆包 CLI -p - 从 stdin 读提示词（无 4000 字截断）；always_allow 放开本地操作，"
+                    "靠 worktree 隔离兜底；登录用 doubao login 扫码"),
     # —— 仅探测（启动方式各异，添加时在自定义表单补全无头参数） ——
     _mk_preset("openclaude", "OpenClaude", "OCL", "#f97316", ["openclaude"]),
     _mk_preset("autohand", "Autohand", "AH", "#60a5fa", ["autohand"]),
