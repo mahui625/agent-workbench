@@ -2370,13 +2370,24 @@ def _mcp_stdio(server, steps):
         return [], "未配置 MCP command"
     env = os.environ.copy()
     env.update({str(k): str(v) for k, v in (server.get("env") or {}).items()})
+    # 诊断上下文：只记脱敏指纹，绝不记录完整 env / argv / 凭据值。
+    _diag_t0 = time.perf_counter()
+    _diag_watch = ("PYTHONHOME", "PYTHONPATH", "PYTHONIOENCODING", "PYTHONUTF8", "PYTHONEXECUTABLE",
+                   "VIRTUAL_ENV", "UV_INDEX_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                   "NO_PROXY", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "PATH")
+    _diag = {"cmd": Path(str(cmd[0])).name, "cwd": os.getcwd(),
+             "env_present": {k: ("1" if env.get(k) else "0") for k in _diag_watch},
+             "steps": [str(s[0]) for s in steps], "timeout": MCP_TIMEOUT}
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                              env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as ex:
+        ai_log("ERROR", "MCP_STDIO_DIAG", result="SPAWN_FAIL", summary="MCP 进程创建失败诊断",
+               context={**_diag, "error": redact(str(ex)[:200])})
         return [], "启动 MCP 失败：" + redact(str(ex)[:200])
     q = queue.Queue()
+    _diag_io = {"stdout_eof": False, "stderr_bytes": 0, "stderr_tail": "", "stderr_last": time.time()}
 
     def _reader():
         try:
@@ -2385,12 +2396,27 @@ def _mcp_stdio(server, steps):
         except Exception as ex:
             q.put(("err", str(ex)))
         finally:
+            _diag_io["stdout_eof"] = True
             q.put(("eof", ""))
 
+    def _stderr_drain():
+        """持续排空 stderr，只保留末 4KiB 有界缓冲；排空会改变背压，故须记录字节数备查。"""
+        try:
+            for line in p.stderr:
+                _diag_io["stderr_bytes"] += len(line)
+                _diag_io["stderr_tail"] = (_diag_io["stderr_tail"] + line)[-4096:]
+                _diag_io["stderr_last"] = time.time()
+        except Exception:
+            pass
+
     threading.Thread(target=_reader, daemon=True).start()
+    _diag_stderr_thread = threading.Thread(target=_stderr_drain, daemon=True)
+    _diag_stderr_thread.start()
     results, err = [], ""
+    cur_method = str(steps[0][0]) if steps else ""
     try:
         for i, (method, params, notify) in enumerate(steps, 1):
+            cur_method = str(method)
             msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
             if not notify:
                 msg["id"] = i
@@ -2440,6 +2466,24 @@ def _mcp_stdio(server, steps):
     except Exception as ex:
         err = "MCP 通信异常：" + redact(str(ex)[:200])
     finally:
+        # 诊断快照必须在任何清理动作之前采集；清理后的退出码不得覆盖原始值。
+        if err:
+            _diag_stderr_thread.join(timeout=0.1)
+        try:
+            _diag_poll = p.poll()
+        except Exception:
+            _diag_poll = None
+        _diag_snapshot = {"method": cur_method, "pid": p.pid,
+                          "poll_before_cleanup": _diag_poll,
+                          "elapsed_ms": int((time.perf_counter() - _diag_t0) * 1000),
+                          "stdout_eof": _diag_io["stdout_eof"],
+                          "stderr_bytes": _diag_io["stderr_bytes"],
+                          "stderr_tail": sanitize(_diag_io["stderr_tail"][-400:], 400),
+                          "error": err or ""}
+        ai_log("WARN" if err else "INFO", "MCP_STDIO_DIAG",
+               result="ERR" if err else "OK",
+               summary="MCP stdio 清理前诊断快照" + ("（首错：" + str(err)[:120] + "）" if err else ""),
+               context={**_diag, **_diag_snapshot})
         try:
             p.stdin.close()
         except Exception:
@@ -2455,6 +2499,10 @@ def _mcp_stdio(server, steps):
                 p.kill()
             except Exception:
                 pass
+        ai_log("INFO", "MCP_STDIO_DIAG", result="CLEANED",
+               summary="MCP stdio 清理后状态（仅备查，不覆盖原始值）",
+               context={"pid": p.pid, "poll_after_cleanup": p.poll(),
+                        "stderr_bytes": _diag_io["stderr_bytes"]})
     return results, err
 
 
