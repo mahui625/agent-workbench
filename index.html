@@ -25,12 +25,8 @@ button.primary:hover{background:#1d4ed8}
 button.green{background:#065f46;border-color:#059669;color:#d1fae5}
 button.danger{background:#4c1d24;border-color:#991b1b;color:#fee2e2}
 button:disabled{opacity:.45;cursor:not-allowed}
-.ring{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 16px;margin-bottom:14px;min-height:52px}
-.node{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);font-weight:600;font-size:13px}
-.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
-.arrow{color:var(--muted)}
-.agents{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px}
-.acard{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px;position:relative;overflow:hidden;min-height:76px}
+.agents{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr));gap:10px;margin-bottom:12px}
+.acard{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 13px;position:relative;overflow:hidden}
 .acard:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--c)}
 .atop{display:flex;align-items:center;gap:9px}
 .ab{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;font-weight:700;font-size:12px;color:#0b0f17;background:var(--c)}
@@ -40,24 +36,20 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .ast.review{background:#3b2454;color:#d8b4fe}
 .ast.wait{background:#3a2a20;color:var(--amber)}
 .adesc{font-size:12px;color:var(--muted);margin-top:8px}
-.grid{display:grid;grid-template-columns:300px minmax(0,1fr);gap:14px;align-items:stretch}
+.grid{display:grid;grid-template-columns:clamp(282px,24vw,340px) minmax(0,1fr);gap:12px;align-items:start}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;min-width:0}
-.panel h2{font-size:13px;margin:0 0 12px;display:flex;align-items:center;gap:8px;min-height:24px}
+.panel h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px;min-height:24px}
 label{display:block;font-size:12px;color:var(--muted);margin:10px 0 5px}
 input,textarea,select{width:100%;background:#0e1420;border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:8px 10px;font:inherit}
 textarea{resize:vertical;min-height:76px}
 input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
-.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:auto;padding-top:14px}
-.stat{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
-.stat b{display:block;font-size:19px}
-.stat span{font-size:11px;color:var(--muted)}
 .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:start}
 .col{background:#0e1420;border:1px solid var(--line);border-radius:10px;padding:9px;max-height:330px;overflow:auto}
 .col h3{font-size:12px;margin:0 0 8px;color:var(--muted);display:flex;justify-content:space-between}
 .tcard{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 9px;margin-bottom:6px}
 .tcard.blocked{border-color:#7f1d1d;background:#24171c}
 .tcard.done{border-color:#14532d}
-.ttitle{font-weight:600;font-size:12px;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ttitle{font-weight:600;font-size:13px;margin-bottom:5px;overflow-wrap:anywhere}
 .tmeta{font-size:11px;color:var(--muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .pill{font-size:10px;padding:1px 6px;border-radius:5px;background:#223049;color:#cbd5e1}
 .tcard details{margin-top:6px}
@@ -83,7 +75,7 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
 .shadd textarea{min-height:90px}
 .shctx{margin-top:8px;font-size:11px;color:var(--muted);white-space:pre-wrap;word-break:break-word;background:#0b101a;border:1px solid var(--line);border-radius:6px;padding:9px;max-height:260px;overflow:auto}
 .minibtn{padding:3px 9px;font-size:11px;margin-left:auto}
-.feed{margin-top:10px}
+.feed{margin-top:8px}
 .feed>details>summary{cursor:pointer;font-size:12px;color:var(--muted);padding:4px 0}
 .feedlist{max-height:170px;overflow:auto;font-size:11px;color:var(--muted);margin-top:6px}
 .arch{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:#0e1420;padding:0 10px}
@@ -101,8 +93,6 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
 .refs{font-size:11px;color:var(--muted);margin-top:14px}
 .refs a{color:var(--blue);text-decoration:none}
 .chatpanel{margin-top:14px}
-.chatbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
-.chatbar select{width:auto;min-width:150px}
 .hsw{display:flex;gap:4px;align-items:center;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap}
 .hsw input{accent-color:var(--blue)}
 .dbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:0 0 10px;padding:8px 10px;background:#0e1420;border:1px solid var(--line);border-radius:8px}
@@ -113,19 +103,13 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
 .dbar input[type=text]{flex:1;min-width:130px;background:var(--panel2);border:1px solid var(--line);color:var(--tx);border-radius:6px;padding:5px 8px;font-size:12px}
 .dbar button{padding:4px 9px;font-size:12px;border-radius:6px}
 .dbar .dmsg{flex-basis:100%;font-size:11px;color:var(--blue)}
-.chatlist{height:min(62vh,720px);min-height:480px;overflow:auto;background:#0e1420;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.chatlist{height:clamp(250px,37vh,520px);overflow:auto;background:#0e1420;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
 .chathint{display:none;font-size:12px;padding:8px 11px;border-radius:8px;margin-bottom:10px;border:1px solid #f59e0b;color:#fcd34d;background:#2a1e0b}
 .chathint.waiting{display:block}
 .msg{display:flex;gap:9px;padding:8px 0;border-bottom:1px solid #1b2536}
 .msg:last-child{border-bottom:none}
-.mav{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;font-size:10px;font-weight:700;flex:none;background:#243248;color:#cbd5e1}
-.msg.system .mav,.msg.scheduler .mav{background:#1e293b;color:#94a3b8}
-.msg.human .mav{background:#2563eb;color:#fff}
+.mav{display:grid;place-items:center;overflow:hidden;background:#243248;color:#cbd5e1}
 .msg .mbody{flex:1;min-width:0}
-.msg .mhead{font-size:11px;color:var(--muted);display:flex;gap:8px;align-items:center;margin-bottom:2px}
-.msg .mhead b{color:var(--tx)}
-.mrole{font-size:10px;padding:1px 6px;border-radius:4px;background:#223049;color:#cbd5e1;flex:none}
-.msg .mtext{font-size:12px;white-space:pre-wrap;word-break:break-word;color:#d6e1f0}
 .msg.kind-review .mtext{color:#fde68a}
 .msg.kind-reject .mtext{color:#fecaca}
 .msg.kind-pass .mtext{color:#a7f3d0}
@@ -146,14 +130,13 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
 #chatResult{font-size:12px;color:var(--muted);margin-top:5px}
 .atbtns{display:flex;gap:5px}
 .atbtns button{padding:5px 9px;font-size:11px}
-@media(max-width:1000px){.grid{grid-template-columns:1fr}.agents{grid-template-columns:1fr}}
 .modal{position:fixed;inset:0;background:rgba(5,8,14,.78);display:none;align-items:center;justify-content:center;z-index:99;padding:20px}
 .modal.open{display:flex}
 .mbox{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(1050px,100%);max-height:86vh;display:flex;flex-direction:column;overflow:hidden}
-.mhead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:14px 18px;border-bottom:1px solid var(--line)}
-.mhead h2{font-size:16px;margin:0}
-.mhead select{width:auto;padding:5px 9px;font-size:12px}
-.mbody{overflow:auto;padding:12px 18px;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
+.mbox .mhead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:14px 18px;border-bottom:1px solid var(--line)}
+.mbox .mhead h2{font-size:16px;margin:0}
+.mbox .mhead select{width:auto;padding:5px 9px;font-size:12px}
+.mbox .mbody{overflow:auto;padding:12px 18px;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
 .lrow{border-bottom:1px solid var(--line);padding:7px 0;display:flex;gap:9px;align-items:flex-start}
 .lrow .ts{color:var(--muted);white-space:nowrap}
 .lrow .lv{font-weight:700;padding:1px 6px;border-radius:4px;font-size:10px;white-space:nowrap}
@@ -175,6 +158,86 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
 .bmsg.ok{display:block;background:#0d3327;border:1px solid #1d5a45;color:#a7f3d0}
 .bmsg.err{display:block;background:#3b1d22;border:1px solid #7f2933;color:#fecaca}
 .thumb{width:22px;height:22px;object-fit:cover;border-radius:4px;flex:0 0 auto}
+/* 两个页面使用相同的本地字体与交互色 */
+:root{color-scheme:dark;--bg:#0c1019;--panel:#151c29;--panel2:#1b2536;--line:#2c394e;--tx:#edf2fc;--muted:#a4b4ca;--blue:#8dbdff}
+body{font-size:13px;line-height:1.55}
+header{gap:10px;margin-bottom:14px;min-height:36px}
+h1{font-size:19px;display:flex;gap:10px;align-items:center;letter-spacing:.2px}
+h1:before{content:"";width:10px;height:10px;background:#90c7ff;border-radius:3px;box-shadow:12px 0 #578ef5,0 12px #5488f3,12px 12px #8a8afa;margin:0 12px 12px 0}
+button,input,textarea,select{border-radius:7px;min-width:0}
+button{padding:6px 12px}
+button.primary{background:#3265d5;color:white;border:1px solid #4d7dea;font-weight:600;padding:7px 14px}
+button.primary:hover{background:#295ac5}
+input,textarea,select{padding:7px 10px;background:#0f1623}
+input:focus,textarea:focus,select:focus{border-color:#669dff}
+input[type=checkbox]{width:15px;height:15px;accent-color:#568fff;vertical-align:middle;margin:0 3px 0 0;flex:none}
+:focus-visible{outline:2px solid #88b7ff;outline-offset:2px}
+summary{cursor:pointer}
+button,a,summary{touch-action:manipulation}
+header a{font-size:13px;color:var(--blue);text-decoration:none;padding:5px 9px}
+header a:hover{background:var(--panel2);border-radius:6px}
+.badge{line-height:1.45;font-variant-numeric:tabular-nums}
+@media(max-width:640px){.wrap{padding:12px}header{gap:7px}header .spacer{display:none}header a{margin-left:auto}button{min-height:34px}h1{font-size:17px}}
+
+.wrap{padding:16px 22px 30px;max-width:1580px}
+.hsw,.dbar label{margin:0}
+.acard,.panel,.arts{border-radius:11px}
+.ab,.mav{width:32px;height:32px;flex:none;font-size:11px;font-weight:750;border-radius:9px}
+.atop{gap:7px;flex-wrap:wrap}
+.aname{font-size:14px;overflow-wrap:anywhere}
+.ast{font-size:11px;white-space:nowrap}
+.adesc{margin-top:6px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+aside,main,.stat,.boardHead,.chatbar{min-width:0}
+.panel{padding:14px}
+#briefText{min-height:100px}
+.battach{border:0;margin-top:4px;padding:0}
+.battach label,.battach input[type=file]{font-size:12px}
+.battach input::file-selector-button{border:0;border-radius:4px;background:#25344b;color:#dce9ff;padding:4px 8px;cursor:pointer}
+.chips:empty,#gateBox:empty,#chatResult:empty,.dmsg:empty,.arts:empty{display:none}
+#advOpts label{display:flex;align-items:center;gap:4px}
+aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);background:var(--panel)}
+#arts,#sharedList,#attachBox,#archRows{max-height:210px;overflow:auto}
+.artrow,.arow{flex-wrap:wrap;font-size:12px;gap:6px;overflow-wrap:anywhere}
+.artrow a{flex:1 1 100px}
+.artrow .aby{font-weight:600;white-space:normal}
+.artrow .am{font-size:11px;white-space:normal}
+.boardHead,.stats,.stat,.chatbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.boardHead,.chatbar{margin-bottom:12px}
+.boardHead h2,.chatbar h2{margin:0}
+#updated,.mhead time{margin-left:auto;font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.stats{gap:14px;border-left:1px solid var(--line);padding-left:14px}
+.stat{color:var(--muted);font-size:12px;gap:6px}
+.stat b{color:var(--tx);font-size:16px;font-variant-numeric:tabular-nums}
+.stat.attention,.stat.attention b{color:var(--amber)}
+.empty{text-align:center;padding:23px 8px}
+.cols .empty{grid-column:1/-1;background:#111825;border:1px dashed #324159;border-radius:8px}
+.col h3{font-weight:600;color:#c3d3ed}
+.col h3 span:last-child{color:var(--blue)}
+.tmeta,.tcard summary,.pre,.verdict,.acts button,.pill{font-size:12px}
+.tcard:last-child{margin-bottom:0}
+.acts,.atbtns,.lrow,.feedlist div{flex-wrap:wrap}
+.feedlist,.lrow,.gate,.tmeta,.chip{overflow-wrap:anywhere}
+.chatpanel{margin-top:12px}
+.chatbar select{width:min(340px,65%);margin-left:auto;padding:5px 8px;font-size:12px}
+.bridge{font-size:12px;color:var(--muted);margin:0 0 9px}
+.bridge summary{width:fit-content}
+.dbstate{margin-left:6px;color:var(--green)}
+.dbstate.off{color:var(--muted)}
+.dbstate.auto{color:var(--amber);font-weight:600}
+.dbar{margin:7px 0 0}
+.chatlist{padding:0 14px}
+.msg{gap:11px;padding:11px 0;border-color:#223048}
+.msg .mhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:3px;color:var(--muted);font-size:12px}
+.mhead b{font-size:14px;color:#f6f9ff;overflow-wrap:anywhere}
+.mrole{font-size:11px;line-height:19px;padding:0 6px;background:#263753;color:#c8ddff;border-radius:5px;overflow-wrap:anywhere}
+.kind-review .mrole{background:#42341d;color:#ffdb8e}
+.mtopic{flex:1 1 70px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msg .mtext{font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;color:#dce6f5}
+.atbtns button{font-size:12px;padding:5px 7px;color:#b8d6ff}
+.mbox select{max-width:100%}
+@media(max-width:1100px){.agents{grid-template-columns:repeat(2,minmax(0,1fr))}.wrap{padding:12px}.grid{grid-template-columns:270px minmax(0,1fr)}}
+@media(max-width:820px){.grid{grid-template-columns:minmax(0,1fr)}aside{display:contents}aside .arts{order:2;margin:0}.chatcomposer input{flex-basis:100%}.stats{border:0;padding:0}.boardHead{gap:8px}.panel{padding:12px}}
+@media(max-width:590px){header .hsw{margin-left:auto}header a{margin:0}header{gap:6px}header button{padding:5px 9px}#btnCtrl{margin-left:auto}.agents{gap:7px}.acard{padding:9px}.atop{gap:5px}.aname{font-size:12px}.ab{display:none}.ast{margin:0;padding:1px 5px}.adesc{font-size:11px}.stats{order:3;flex-basis:100%;justify-content:space-between;gap:5px}.stat{gap:4px}.chatlist{padding:0 8px;height:42vh}.msg{gap:7px}.msg .mhead{gap:5px}.mtopic{order:4;flex-basis:100%}.chatcomposer{gap:6px}.atbtns{flex-basis:100%}.arow b{max-width:70%}.mav{width:28px;height:28px}.modal{padding:8px}}
 </style>
 </head>
 <body>
@@ -185,34 +248,25 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
   <span class="spacer"></span>
   <label class="hsw" title="关闭看板窗口后自动停止服务并释放端口、线程与剪贴板"><input type="checkbox" id="autoClose"> 关页即停服</label>
   <button id="btnLogs">AI 日志</button>
-  <a href="/setup" class="badge" style="text-decoration:none">配置</a>
+  <a href="/setup">配置</a>
   <button id="btnDemo">示例任务</button>
   <button id="btnCtrl" class="primary">开始派单</button>
 </header>
 
-<div class="ring">
-  <span class="node" style="--c:#38bdf8"><i class="dot" style="background:#38bdf8"></i>DeepSeek Harness</span>
-  <span class="arrow">→</span>
-  <span class="node" style="--c:#fb923c"><i class="dot" style="background:#fb923c"></i>WorkBuddy</span>
-  <span class="arrow">→</span>
-  <span class="node" style="--c:#a78bfa"><i class="dot" style="background:#a78bfa"></i>Codex</span>
-  <span class="arrow">→</span>
-  <span class="node" style="--c:#38bdf8"><i class="dot" style="background:#38bdf8"></i>DeepSeek Harness</span>
-</div>
-
 <div class="agents" id="agents"></div>
 
 <div class="grid">
+  <aside>
   <div class="panel">
-    <h2>提需求</h2>
+    <h2>新建需求</h2>
     <form id="briefForm">
-      <textarea id="briefText" required placeholder="需求内容"></textarea>
+      <textarea id="briefText" required aria-label="需求内容" placeholder="描述目标、交付格式和验收要求"></textarea>
       <div class="battach">
-        <label for="briefFiles">附件 · 图片 / 文本 / PDF（最多 5 个，单个 ≤8MB）</label>
+        <label for="briefFiles">附件 · 最多 5 个，每个 ≤ 8 MB</label>
         <input type="file" id="briefFiles" multiple accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.svg,.md,.txt,.html,.json,.csv,.yaml,.yml,.xml,.pdf">
         <div class="chips" id="fileChips"></div>
-        <label for="briefLink">参考链接（回车或点＋添加）</label>
-        <div class="linkadd"><input id="briefLink" placeholder="https://..."><button type="button" class="sm" id="btnAddLink">＋</button></div>
+        <label for="briefLink">参考链接</label>
+        <div class="linkadd"><input id="briefLink" placeholder="https://..."><button type="button" class="sm" id="btnAddLink" aria-label="添加链接">＋</button></div>
         <div class="chips" id="linkChips"></div>
       </div>
       <div style="margin-top:10px"><button class="green" type="submit" id="briefSubmit" style="width:100%">提交需求</button></div>
@@ -235,18 +289,9 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
       <div style="margin-top:14px"><button class="primary" type="submit" style="width:100%">加入队列</button></div>
     </form>
     </details>
-    <div class="stats" id="stats"></div>
+
   </div>
 
-  <div class="panel">
-    <h2>任务看板 <span class="badge" id="updated">--</span></h2>
-    <div class="cols" id="cols"></div>
-    <div id="archiveBox">
-      <details class="arch" id="archDetails" hidden>
-        <summary id="archSummary"></summary>
-        <div id="archRows"></div>
-      </details>
-    </div>
     <div class="arts" id="sharedBox">
       <div id="sharedList"></div>
       <details class="shadd" id="sharedAdd"><summary>+ 添加资料</summary>
@@ -261,6 +306,17 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
       </details>
     </div>
     <div class="arts" id="attachBox"></div>
+  </aside>
+  <main>
+  <div class="panel board">
+    <div class="boardHead"><h2>任务看板</h2><div class="stats" id="stats"></div><time id="updated" title="上次更新">--</time></div>
+    <div class="cols" id="cols"></div>
+    <div id="archiveBox">
+      <details class="arch" id="archDetails" hidden>
+        <summary id="archSummary"></summary>
+        <div id="archRows"></div>
+      </details>
+    </div>
     <div class="arts" id="arts"></div>
     <div class="feed">
       <details><summary>事件账本 <span id="feedCount">0</span></summary>
@@ -268,28 +324,25 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
       </details>
     </div>
   </div>
-</div>
 
 <div class="panel chatpanel">
-  <h2>Agent 群聊 <span class="badge" id="chatCount">0 条</span></h2>
-  <div class="chatbar">
-    <select id="chatFilter"><option value="">全部话题</option></select>
+  <div class="chatbar"><h2>群聊 <span class="badge" id="chatCount">0 条</span></h2>
+    <select id="chatFilter" aria-label="筛选群聊话题"><option value="">全部话题</option></select>
   </div>
   <div class="chathint" id="chatHint"></div>
+  <details class="bridge"><summary>豆包桌面版 <span class="dbstate" id="dbWindow">检测中</span></summary>
   <div class="dbar" id="desktopBar">
-    <span class="dbadge">豆包桌面版</span>
-    <span class="dbstate" id="dbWindow">检测中</span>
     <label><input type="checkbox" id="dbCapture"> 自动收回答</label>
     <label><input type="checkbox" id="dbAutoSend"> 自动发到豆包</label>
     <button type="button" id="dbCopy">复制给豆包</button>
     <button type="button" id="dbSend">发到豆包</button>
     <input type="text" id="dbAnswer" placeholder="粘贴豆包回答（手动回灌）">
     <button type="button" id="dbIngest">回灌群聊</button>
-    <span class="dmsg" id="dbMsg"></span>
-  </div>
-  <div class="chatlist" id="chatlist"></div>
+    <span class="dmsg" role="status" id="dbMsg"></span>
+  </div></details>
+  <div class="chatlist" id="chatlist" tabindex="0" aria-label="群聊消息"></div>
   <form class="chatcomposer" id="chatForm">
-    <input id="chatText" placeholder="发送只补充背景，审批请使用卡片" autocomplete="off">
+    <input aria-label="群聊消息内容" id="chatText" placeholder="补充背景，审批请用任务卡" autocomplete="off">
     <div class="atbtns"><button type="button" class="atbtn" data-at="@dsh ">@DSH</button><button type="button" class="atbtn" data-at="@codebuddy ">@WB</button><button type="button" class="atbtn" data-at="@codex ">@CX</button><button type="button" class="atbtn" data-at="@豆包 ">@豆包</button></div>
     <button class="primary" type="submit">发送</button>
     <button id="dispatchChat" type="submit" title="只 @ 一位 Agent 后创建新任务">@ 派单</button>
@@ -297,6 +350,8 @@ button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
   <div id="chatResult" role="status"></div>
 </div>
 
+</main>
+</div>
 <div class="refs" id="refs"></div>
 </div>
 
@@ -323,8 +378,8 @@ const ACTIVE_COLS = [
   ["ASSIGNED", "执行中"],
   ["REVIEW_WAIT", "待互审"],
   ["REVIEWING", "互审中"],
-  ["REWORK_QUEUED", "封驳返工"],
-  ["BLOCKED", "人工闸门"]
+  ["REWORK_QUEUED", "待返工"],
+  ["BLOCKED", "待确认"]
 ];
 let state = null;
 let expanded = new Set();
@@ -340,8 +395,11 @@ const short = (s, n) => cut(oneLine(s), n);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const KIND_ROLE = {dispatch:"派单",assign:"派单",report:"执行",error:"执行异常",review:"审核",reject:"封驳",pass:"闭环",gate:"闸门",plan:"拆解",brief:"需求",note:"插话",tool:"工具",shared:"共享",attachment:"附件"};
 const agentName = id => agentsById.get(id)?.name || id || "-";
-const senderName = id => agentsById.get(id)?.name
-  || ({human:"先生",scheduler:"调度器",system:"调度器"}[id]) || id || "-";
+const senders = new Map([
+  ["human", ["我","我","#83bcff"]], ["scheduler", ["调度器","调","#aebed6"]],
+  ["system", ["系统","系","#a9bfd1"]], ["doubao", ["豆包","豆","#f5a8d8"]]
+]);
+const senderName = id => agentsById.get(id)?.name || senders.get(id)?.[0] || id || "未知发送者";
 
 async function api(path, body) {
   const r = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {});
@@ -369,12 +427,12 @@ function renderAgents() {
     const b = cur && cur.startsWith("B-") ? (state.briefs || []).find(x => x.id === cur) : null;
     let st = "空闲", cls = "ast";
     if (!a.ready) { st = a.free_tier && (state.desktop || {}).window_found ? "桌面版群聊中" : "待接入"; cls = "ast wait"; }
-    else if (b) { st = "拆解需求中 · " + b.id; cls = "ast busy"; }
-    else if (t && t.status === "REVIEWING") { st = "审核中 · " + t.id; cls = "ast review"; }
-    else if (t) { st = "执行中 · " + t.id; cls = "ast busy"; }
+    else if (b) { st = "拆解需求中 · " + b.id.slice(-4); cls = "ast busy"; }
+    else if (t && t.status === "REVIEWING") { st = "审核中 · " + t.id.slice(-4); cls = "ast review"; }
+    else if (t) { st = "执行中 · " + t.id.slice(-4); cls = "ast busy"; }
     return `<div class="acard" style="--c:${esc(a.color)}">
       <div class="atop"><span class="ab">${esc(a.badge)}</span><span class="aname">${esc(a.name)}</span><span class="${cls}">${esc(st)}</span></div>
-      <div class="adesc">${esc(cur ? (b ? b.text : (t ? t.title : cur)) : "空闲")}${state.backend === "api" ? ' · <b>' + esc(a.model) + '</b>' : ''}${a.skills || a.mcp ? ' · skill ' + esc(a.skills || 0) + ' / MCP ' + esc(a.mcp || 0) : ''}${quotaNote(a.id)}</div>
+      <div class="adesc">${esc([cur ? (b?.text || t?.title || cur) : "",state.backend === "api" ? a.model : "CLI", "Skill " + (a.skills || 0), "MCP " + (a.mcp || 0)].filter(Boolean).join(" · "))}${quotaNote(a.id)}</div>
     </div>`;
   }).join("");
 }
@@ -383,8 +441,8 @@ function renderStats() {
   const c = {};
   state.tasks.forEach(t => c[t.status] = (c[t.status] || 0) + 1);
   const bs = state.briefs || [];
-  const items = [["需求单", bs.length], ["已完成", doneCount], ["执行/审核", (c.ASSIGNED||0)+(c.REVIEWING||0)], ["等待您", (c.BLOCKED || 0) + bs.filter(x => x.status === "NEEDS_HUMAN").length]];
-  $("stats").innerHTML = items.map(([k,v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("");
+  const items = [["需求", bs.length], ["已完成", doneCount], ["执行与审核", (c.ASSIGNED||0)+(c.REVIEWING||0)], ["待确认", (c.BLOCKED || 0) + bs.filter(x => x.status === "NEEDS_HUMAN").length]];
+  $("stats").innerHTML = items.map(([k,v]) => `<div class="stat${k === "待确认" && v ? " attention" : ""}"><span>${k}</span><b>${v}</b></div>`).join("");
 }
 
 function renderGate() {
@@ -414,14 +472,14 @@ function renderCols() {
   $("cols").innerHTML = groups.length
     ? groups.map(([label, ts]) => `<div class="col"><h3><span>${label}</span><span>${ts.length}</span></h3>` +
         ts.map(t => card(t)).join("") + `</div>`).join("")
-    : `<div class="empty">无在途任务</div>`;
+    : `<div class="empty">暂无进行中的任务</div>`;
 }
 
 function renderArchive() {
   const details = $("archDetails");
   const rows = $("archRows");
   const hist = archived, done = doneCount;
-  details.hidden = false;
+  details.hidden = !hist.length;
   $("archSummary").textContent =
     `历史归档 ${hist.length} · 完成 ${done} / 取消 ${hist.length - done}${details.open ? " ▾" : " ▸"}`;
   if (!details.open) {
@@ -474,6 +532,7 @@ function card(t) {
 function renderFeed() {
   $("feedCount").textContent = state.events.length;
   const evs = state.events.slice().reverse().slice(0, 60);
+  $("feed").closest(".feed").hidden = !evs.length;
   $("feed").innerHTML = evs.map(e =>
     `<div><span class="ts">${esc(e.ts.slice(11,19))}</span><code>${esc(e.event)}</code><span>${esc(e.task_id)} ${esc(e.data.status || e.data.verdict || e.data.error || "")}</span></div>`
   ).join("");
@@ -536,25 +595,26 @@ function renderChat() {
     sel.value = cur;
     lastTopics = topics;
   }
-  $("chatCount").textContent = msgs.length + " 条";
   const list = $("chatlist");
   const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
   const shown = sel.value ? msgs.filter(m => m.task_id === sel.value) : msgs;
   list.innerHTML = shown.map(m => {
-    const a = agentsById.get(m.from) || agentsById.get(m.actor);
-    const human = m.from === "human" || m.actor === "human";
-    const av = a ? a.badge : (human ? "先生" : "调度");
-    const who = a ? a.name : (human ? "先生" : "调度器");
-    const color = a ? a.color : "";
+    const id = m.from || m.actor || "";
+    const a = agentsById.get(id);
+    const who = String(senderName(id));
+    const [, icon, tint] = senders.get(id) || [];
+    const av = a?.badge || icon || Array.from(who).slice(0,2).join("");
+    const color = a?.color || tint || "#b3bee0";
     const role = m.role || KIND_ROLE[m.kind] || "";
-    const cls = (m.from === "system" || m.from === "scheduler") ? "scheduler" : esc(m.from);
+    const cls = esc(id);
     const t = tasksById.get(m.task_id) || archivedById.get(m.task_id);
-    const tag = t ? t.id + " · " + t.title : (m.task_id || "");
+    const tag = t ? t.title : (m.task_id === "GLOBAL" ? "" : m.task_id);
     return `<div class="msg ${cls} kind-${esc(m.kind)}">
-      <div class="mav" style="${color ? 'background:' + esc(color) + ';color:#0b0f17' : ''}" title="${esc(who)}">${esc(av)}</div>
-      <div class="mbody"><div class="mhead"><b>${esc(who)}</b>${role ? `<span class="mrole">${esc(role)}</span>` : ""}<span>${esc((m.ts || '').slice(11, 19))}</span>${tag ? `<span>· ${esc(tag)}</span>` : ""}</div>
+      <div class="mav" aria-hidden="true" style="background:${esc(color)};color:#101622">${esc(av)}</div>
+      <div class="mbody"><div class="mhead"><b title="${esc(id)}">${esc(who)}</b>${role && role !== who ? `<span class="mrole">${esc(role)}</span>` : ""}${tag ? `<span class="mtopic" title="${esc(m.task_id)} · ${esc(tag)}">${esc(tag)}</span>` : ""}<time>${esc((m.ts || '').slice(11,19))}</time></div>
       <div class="mtext">${esc(m.text)}</div></div></div>`;
-  }).join("");
+  }).join("") || '<div class="empty">暂无消息</div>';
+  $("chatCount").textContent = shown.length + " 条";
   if (nearBottom) list.scrollTop = list.scrollHeight;
 }
 
@@ -565,7 +625,10 @@ function renderDesktop() {
   w.textContent = d.window_found
     ? (d.waiting ? "窗口就绪 · 等回答 " + (d.waiting_sec || 0) + "s" : "窗口就绪")
     : "未找到豆包窗口";
-  w.className = "dbstate" + (d.window_found ? "" : " off");
+  if (d.auto_send) w.textContent += " · 自动发送已开启";
+  if (d.auto_capture) w.textContent += " · 自动收取已开启";
+  w.className = "dbstate" + (d.auto_send ? " auto" : d.window_found ? "" : " off");
+  if (d.waiting || d.last_error) $("desktopBar").closest("details").open = true;
   $("dbCapture").checked = !!d.auto_capture;
   $("dbAutoSend").checked = !!d.auto_send;
   $("dbMsg").textContent = d.last_error ||
