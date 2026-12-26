@@ -1,0 +1,26 @@
+# ---- Credentials: NEVER commit ----
+.local.env
+.env
+.env.*
+*.local.env
+*.local.json
+!.env.example
+
+# ---- Runtime ledgers, logs and private content ----
+*.jsonl
+*.log
+workbench.log
+
+# ---- Generated artifacts / user data ----
+output/
+attachments/
+shared/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+
+# ---- OS ----
+Thumbs.db
+desktop.ini
+.DS_Store

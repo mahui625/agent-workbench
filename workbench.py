@@ -1,0 +1,2975 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""三 Agent 环形互审工作台（标准库零依赖）
+
+参考架构：
+- cft0808/edict：状态机 + 门下封驳（审核不通过打回重做）+ 实时看板
+- getpaseo/paseo：多 provider 统一命令适配器 + 工作区隔离
+- Tencent/LoopForge：人工审批闸门（超轮次 / 出错停机等人）
+
+核心约束：
+- 每个 Agent 同一时刻最多占一项工作（执行或审核都算，单飞锁）。
+- 环形互审：dsh 的活由 codebuddy 审，codebuddy 的活由 codex 审，codex 的活由 dsh 审。
+- 原始事实逐字落盘 tasks.jsonl（append-only），内存状态由事件回放重建。
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import urllib.error
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.request import Request, urlopen
+import doubao_desktop as DD
+
+BASE = Path(__file__).resolve().parent
+CONFIG_PATH = BASE / "config.json"
+LEDGER_PATH = BASE / "tasks.jsonl"
+BRIEF_PATH = BASE / "briefs.jsonl"
+CHAT_PATH = BASE / "messages.jsonl"
+AI_LOG_PATH = BASE / "workbench.log"
+HTML_PATH = BASE / "index.html"
+SETUP_HTML = BASE / "setup.html"
+LOCAL_ENV_PATH = BASE / ".local.env"
+AGENTS_LOCAL_PATH = BASE / "agents.local.json"
+CLI_STATE_PATH = BASE / "cli.local.json"
+
+CFG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+AGENT_MAP = {a["id"]: a for a in CFG["agents"]}
+RING = CFG["review_ring"]
+
+LOCK = threading.RLock()
+DISK_LOCK = threading.RLock()
+LOG_LOCK = threading.Lock()
+LOG_SEQ = 0
+TASKS = {}
+BRIEFS = {}
+EVENTS = []
+MESSAGES = []
+BUSY = {aid: None for aid in AGENT_MAP}
+PAUSED = True
+LIVE = False
+MAX_ROUNDS = int(CFG.get("max_rounds", 3))
+TIMEOUT = int(CFG.get("timeout_sec", 600))
+POLL = float(CFG.get("poll_interval_sec", 1.0))
+STALL_SEC = int(CFG.get("stall_threshold_sec", 180))
+MAX_AUTO_RETRY = int(CFG.get("max_auto_retry", 1))
+PRIORITY_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+# 关闭模式：看板浏览器窗口关闭后自动停服并释放资源。
+# 只有「曾经收到过浏览器心跳」才启用，避免无头/脚本/探测场景误停。
+BROWSER_LOCK = threading.RLock()
+BROWSER_TABS = {}                    # tab_id -> 最后心跳时间
+BROWSER_SEEN = False
+SHUTTING_DOWN = False
+SRV = None
+AUTO_CLOSE = bool(CFG.get("auto_close_on_browser_exit", True))
+HEARTBEAT_SEC = max(1, int(CFG.get("browser_heartbeat_sec", 3)))
+GRACE_SEC = max(3, int(CFG.get("browser_grace_sec", 8)))
+# 工具层：产出根目录、白名单与步数上限
+OUTPUT_ROOT = BASE / "output"
+SHARED_ROOT = BASE / "shared"
+ATTACH_ROOT = BASE / "attachments"
+SHARED_PATH = BASE / "shared.jsonl"
+ARTIFACT_EXT = {".md", ".txt", ".html", ".json", ".csv", ".svg", ".yaml", ".yml", ".xml"}
+ARTIFACT_MAX = 512 * 1024
+SHARED_CONTEXT = bool(CFG.get("shared_context_enabled", True))
+SHARED_MAX_FILES = int(CFG.get("shared_max_files", 40))
+SHARED_CHAT_LINES = int(CFG.get("shared_chat_lines", 12))
+SHARED_CTX_MAX = int(CFG.get("shared_context_max_chars", 9000))
+SHARED_PREVIEW = int(CFG.get("shared_preview_chars", 160))
+SHARED_INJECT_FILES = int(CFG.get("shared_auto_inject_files", 3))
+SHARED_INJECT_CHARS = int(CFG.get("shared_auto_inject_chars", 1600))
+SHARED_KEEP_LINES = int(CFG.get("shared_keep_lines", 5))
+CAP_SOURCES = CFG.get("agent_capabilities", {})
+MCP_TIMEOUT = int(CFG.get("mcp_timeout_sec", 25))
+MCP_TOOL_CACHE_TTL = int(CFG.get("mcp_tool_cache_ttl_sec", 300))
+MCP_TOOL_CACHE = {}
+CAP_AUTO_DECIDE = bool(CFG.get("agent_auto_decide", True))
+SKILL_MAX = int(CFG.get("skill_read_max_chars", 8000))
+CAP_CACHE_TTL = int(CFG.get("cap_cache_ttl_sec", 60))
+_CAP_CACHE = {}
+_CAP_LOCK = threading.Lock()
+TOOLS_ENABLED = bool(CFG.get("tools_enabled", True))
+MAX_TOOL_STEPS = max(1, int(CFG.get("max_tool_steps", 4)))
+WEB_TIMEOUT = int(CFG.get("web_timeout_sec", 15))
+WEB_MAX = int(CFG.get("web_max_chars", 8000))
+TOOL_MIN_GAP = float(CFG.get("tool_min_gap_sec", 1.2))
+TOOL_CACHE_TTL = int(CFG.get("tool_cache_ttl_sec", 600))
+TOOL_CACHE = {}
+TOOL_CACHE_LOCK = threading.Lock()
+_LAST_WEB_TS = [0.0]
+_PRIVATE_HOST = re.compile(
+    r"^(localhost|127\.|0\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\]|::1)", re.I)
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+def log_event(event, task_id, data=None):
+    """原始事实脱敏落盘，先写磁盘再改内存。"""
+    rec = {"ts": now(), "event": event, "task_id": task_id, "data": sanitize(data or {})}
+    line = json.dumps(rec, ensure_ascii=False)
+    with DISK_LOCK:
+        with LEDGER_PATH.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    EVENTS.append(rec)
+    apply_event(rec)
+    emit_chat(rec)
+    ai_log_from_event(rec)
+    return rec
+
+
+def log_brief(event, bid, data=None):
+    """需求编排事件：与任务账本分文件，同样 append-only 脱敏落盘。"""
+    rec = {"ts": now(), "event": event, "task_id": bid, "data": sanitize(data or {})}
+    with DISK_LOCK:
+        with BRIEF_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    EVENTS.append(rec)
+    apply_event(rec)
+    emit_chat(rec)
+    ai_log_from_event(rec)
+    return rec
+
+
+def post_chat(sender, kind, task_id, text, mentions=None, role=None):
+    """群聊消息逐条落盘，按任务话题归属；sender 为具体发出者，role 为动作身份。"""
+    msg = {
+        "ts": now(), "task_id": task_id, "from": sender,
+        "kind": kind, "text": sanitize(text, 2000), "mentions": mentions or [],
+    }
+    if role:
+        msg["role"] = role
+    with DISK_LOCK:
+        with CHAT_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    MESSAGES.append(msg)
+    return msg
+
+
+def desktop_reply(text, tid):
+    """豆包桌面版的回答回灌群聊（桥接层回调）。"""
+    return post_chat("doubao", "report", tid or "GLOBAL", text, [], role="豆包桌面版")
+
+
+def desktop_prompt_from_chat(lines=8):
+    """把群聊最近消息组装成给豆包桌面版的提示。"""
+    tail = MESSAGES[-lines:] if MESSAGES else []
+    body = "\n".join("%s：%s" % (
+        AGENT_MAP.get(m.get("from"), {}).get("name", "先生" if m.get("from") == "human" else "调度器"),
+        (m.get("text") or "")[:300]) for m in tail)
+    return ("【工作台群聊·最近消息】\n" + body +
+            "\n\n请以「豆包」身份给群里一句到几句简洁、可直接使用的回复或结论；不要寒暄，不要复述上面内容。")
+
+
+def emit_chat(rec):
+    """把状态机事件播报成群聊发言，零额外模型调用。"""
+    ev, tid, d = rec["event"], rec["task_id"], rec["data"]
+    t = TASKS.get(tid) or {}
+    title = t.get("title", tid)
+    nm = lambda aid: AGENT_MAP.get(aid, {}).get("name", "调度器") if aid else "调度器"
+    if ev == "TASK_CREATED":
+        ex = d.get("assignee")
+        who = ("@" + nm(ex)) if ex else "@全体"
+        bid = d.get("brief_id")
+        planner = ((BRIEFS.get(bid) or {}).get("last_planner") or (BRIEFS.get(bid) or {}).get("planner")) if bid else None
+        who_by = "拆解官派发" if bid else "先生派发"
+        post_chat(planner or "scheduler", "dispatch", tid, f"{who_by}《{title}》→ {who}", [ex] if ex else [], role="派单")
+    elif ev == "STATE_CHANGED" and d.get("status") == "ASSIGNED":
+        ex, rv = d.get("executor"), d.get("reviewer")
+        post_chat("scheduler", "assign", tid,
+                  f"@{nm(ex)} 接单（第 {t.get('round', 1)} 轮）；完成后交 @{nm(rv)} 审核。", [ex, rv], role="派单")
+    elif ev == "EXEC_DONE":
+        ex, rv = t.get("executor"), t.get("reviewer")
+        err = (d.get("error") or "").strip()
+        out = (d.get("output") or "").strip()
+        if err:
+            post_chat(ex or "scheduler", "error", tid, f"执行异常：{err[:300]}", [ex] if ex else [], role="执行异常")
+        else:
+            post_chat(ex or "scheduler", "report", tid,
+                      f"@{nm(rv)} 执行完成，请审核：{(out or '（无产出）')[:700]}", [rv] if rv else [], role="执行")
+            if d.get("artifact"):
+                post_chat(ex or "scheduler", "pass", tid,
+                          f"产出已落盘：{d['artifact']}", [], role="成果")
+    elif ev == "REVIEW_DONE":
+        rv = d.get("review") or {}
+        reviewer, ex = rv.get("reviewer"), rv.get("executor")
+        issues = "；".join(rv.get("issues") or [])
+        post_chat(reviewer or "scheduler", "review", tid,
+                  f"审核结论 {rv.get('verdict')}｜{rv.get('summary', '')}" + (f"｜问题：{issues}" if issues else ""),
+                  [ex] if ex else [], role="审核")
+    elif ev == "STATE_CHANGED" and d.get("status") == "REWORK_QUEUED":
+        ex = d.get("assignee") or t.get("executor")
+        rv = t.get("reviewer")
+        post_chat(rv or "scheduler", "reject", tid,
+                  f"@{nm(ex)} 审核未通过，返工（第 {t.get('round', 1)} 轮）；仍由 @{nm(rv)} 复审。", [ex] if ex else [], role="封驳")
+    elif ev == "STATE_CHANGED" and d.get("status") == "DONE":
+        post_chat(t.get("reviewer") or "scheduler", "pass", tid, f"《{title}》通过互审，归档完成。", [], role="闭环")
+    elif ev == "STATE_CHANGED" and d.get("status") == "BLOCKED":
+        post_chat(t.get("executor") or "scheduler", "gate", tid,
+                  f"《{title}》人工闸门：{d.get('error', '')}｜@先生 放行或取消。", [], role="闸门")
+    elif ev == "HUMAN_DECISION":
+        post_chat("human", "note", tid, f"人工决策：{d.get('status')}（{d.get('note', '')}）", [], role="决策")
+    elif ev == "HUMAN_NOTE":
+        post_chat("human", "note", tid, d.get("text", ""), d.get("mentions") or [], role="插话")
+    elif ev == "BRIEF_CREATED":
+        post_chat("human", "brief", tid, d.get("text", ""), [], role="需求")
+    elif ev == "BRIEF_DECOMPOSING":
+        pl = d.get("planner")
+        if pl:
+            post_chat("scheduler", "assign", tid, f"@{nm(pl)} 拆解需求，给出子任务与验收标准。", [pl], role="派单")
+    elif ev == "BRIEF_DECOMPOSED":
+        items = d.get("decision") or d.get("tasks") or []
+        post_chat(d.get("planner") or "scheduler", "plan", tid,
+                  f"需求已拆解：{d.get('summary', '')}" +
+                  ("".join(f"\n  {i+1}. {x.get('title','')} → @{nm(x.get('assignee'))}" for i, x in enumerate(items)) if items else ""),
+                  [x.get("assignee") for x in items if x.get("assignee")], role="拆解官")
+    elif ev == "BRIEF_HUMAN_ASK":
+        qs = d.get("questions") or []
+        flags = d.get("risk_flags") or []
+        msg = "@先生 暂停（" + str(d.get("gate_type") or "需要确认") + "）："
+        if qs:
+            msg += "\n" + "\n".join(f"  {i+1}. {q}" for i, q in enumerate(qs))
+        if flags:
+            msg += "\n  风险点：" + "；".join(flags)
+        post_chat((BRIEFS.get(tid) or {}).get("planner") or "scheduler", "gate", tid, msg, [], role="闸门")
+    elif ev == "BRIEF_ANSWER":
+        post_chat("human", "note", tid, f"答复：{d.get('answer', '')}", [], role="答复")
+    elif ev == "BRIEF_STATUS":
+        st, why = d.get("status"), d.get("reason", "")
+        if st == "DONE":
+            label = d.get("title") or (BRIEFS.get(tid) or {}).get("text", tid)[:60]
+            post_chat("scheduler", "pass", tid, f"需求《{label}》全部子任务通过互审，闭环完成。", [], role="闭环")
+        elif st == "WAITING_HUMAN":
+            post_chat("scheduler", "gate", tid, f"需求暂停（{d.get('gate_type') or '需人工介入'}）：{why}｜@先生 放行 / 取消 / 补充要求。", [], role="闸门")
+        elif st == "CANCELLED":
+            post_chat("scheduler", "reject", tid, f"需求已取消：{why}", [], role="终止")
+
+
+def recompute_busy():
+    """由任务 + 需求拆解状态推导每个 Agent 的忙碌锁，保证重启后一致。"""
+    global BUSY
+    BUSY = {aid: None for aid in AGENT_MAP}
+    for x in TASKS.values():
+        if x["status"] == "ASSIGNED" and x.get("executor") in BUSY:
+            BUSY[x["executor"]] = x["id"]
+        elif x["status"] == "REVIEWING" and x.get("reviewer") in BUSY:
+            BUSY[x["reviewer"]] = x["id"]
+    for b in BRIEFS.values():
+        if b["status"] == "DECOMPOSING" and b.get("planner") in BUSY:
+            BUSY[b["planner"]] = b["id"]
+
+
+def apply_event(rec):
+    """事件回放：唯一的状态变更入口。"""
+    ev, tid, d = rec["event"], rec["task_id"], rec["data"]
+    if ev.startswith("BRIEF_"):
+        b = BRIEFS.setdefault(tid, {
+            "id": tid, "text": "", "status": "DECOMPOSING", "planner": None, "last_planner": None,
+            "tasks": [], "questions": [], "risk_flags": [], "summary": "",
+            "answer": "", "reason": "", "gate_type": "", "attachments": [], "links": [],
+            "created_at": rec["ts"], "updated_at": rec["ts"],
+        })
+        b["updated_at"] = rec["ts"]
+        if ev == "BRIEF_CREATED":
+            b.update(text=d.get("text", ""), status="DECOMPOSING",
+                     attachments=d.get("attachments") or [], links=d.get("links") or [])
+        elif ev == "BRIEF_DECOMPOSING":
+            b["planner"] = d.get("planner")
+            if b["status"] != "DECOMPOSING":
+                b["status"] = "DECOMPOSING"
+        elif ev == "BRIEF_DECOMPOSED":
+            b["last_planner"] = d.get("planner") or b.get("planner")
+            b["planner"] = None
+            b["tasks"] = d.get("tasks") or []
+            b["questions"] = d.get("questions") or []
+            b["risk_flags"] = d.get("risk_flags") or []
+            b["summary"] = d.get("summary", "")
+            b["status"] = "NEEDS_HUMAN" if (b["questions"] or b["risk_flags"]) else "RUNNING"
+        elif ev == "BRIEF_HUMAN_ASK":
+            b.update(status="NEEDS_HUMAN", questions=d.get("questions") or [], risk_flags=d.get("risk_flags") or [])
+            if d.get("gate_type"):
+                b["gate_type"] = d["gate_type"]
+        elif ev == "BRIEF_ANSWER":
+            b["answer"] = d.get("answer", "")
+            b["status"] = d.get("next_status", "DECOMPOSING")
+            b["gate_type"] = ""
+        elif ev == "BRIEF_STATUS":
+            b["status"] = d.get("status", b["status"])
+            b["reason"] = d.get("reason", "")
+            if d.get("gate_type"):
+                b["gate_type"] = d["gate_type"]
+        recompute_busy()
+        return
+    if ev == "TASK_CREATED":
+        TASKS[tid] = {
+            "id": tid,
+            "title": d["title"],
+            "description": d.get("description", ""),
+            "assignee": d.get("assignee"),
+            "status": "QUEUED",
+            "round": 1,
+            "executor": None,
+            "reviewer": None,
+            "output": "",
+            "artifact": "",
+            "review": None,
+            "error": "",
+            "notes": [],
+            "brief_id": d.get("brief_id"),
+            "deps": d.get("deps") or [],
+            "priority": d.get("priority", "normal"),
+            "auto_retry": 0,
+            "created_at": rec["ts"],
+            "updated_at": rec["ts"],
+        }
+        return
+    t = TASKS.get(tid)
+    if not t:
+        recompute_busy()
+        return
+    t["updated_at"] = rec["ts"]
+    if ev == "STATE_CHANGED":
+        for k in ("status", "executor", "reviewer", "round", "error", "assignee", "brief_id", "deps", "priority", "auto_retry"):
+            if k in d:
+                t[k] = d[k]
+    elif ev == "EXEC_DONE":
+        t["output"] = d.get("output", "")
+        if d.get("artifact"):
+            t["artifact"] = d["artifact"]
+        if "error" in d:
+            t["error"] = d["error"]
+    elif ev == "REVIEW_DONE":
+        t["review"] = d.get("review", {})
+    elif ev == "HUMAN_DECISION":
+        t["status"] = d["status"]
+        t["review"] = dict(t.get("review") or {}, human_note=d.get("note", ""))
+    elif ev == "HUMAN_NOTE":
+        t.setdefault("notes", []).append(d.get("text", ""))
+    recompute_busy()
+
+
+def replay():
+    # 三本账本各自独立回放：不能因为 tasks.jsonl 不存在就跳过群聊/需求账本，
+    # 否则重启后 MESSAGES 为空，共享广播与群聊要点会从上下文里丢失。
+    recover = []
+    if LEDGER_PATH.exists():
+        for line in LEDGER_PATH.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            EVENTS.append(rec)
+            apply_event(rec)
+    if BRIEF_PATH.exists():
+        for line in BRIEF_PATH.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            EVENTS.append(rec)
+            apply_event(rec)
+    if CHAT_PATH.exists():
+        for line in CHAT_PATH.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                MESSAGES.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    # 重启时把中断中的需求拆解回退到可继续状态
+    for b in BRIEFS.values():
+        if b["status"] == "DECOMPOSING" and b.get("planner"):
+            log_brief("BRIEF_DECOMPOSING", b["id"], {"planner": None, "reason": "服务重启，重新分配拆解 Agent"})
+            log_brief("BRIEF_STATUS", b["id"], {"status": "QUEUED_BRIEF", "reason": "服务重启，等待重新拆解"})
+    # 重启时把中断中的任务回退到可继续状态，避免僵死
+    for t in TASKS.values():
+        if t["status"] == "ASSIGNED":
+            recover.append((t["id"], "QUEUED", t.get("executor")))
+        elif t["status"] == "REVIEWING":
+            recover.append((t["id"], "REVIEW_WAIT", t.get("executor")))
+    for tid, status, executor in recover:
+        log_event("STATE_CHANGED", tid, {
+            "status": status, "executor": executor if status == "QUEUED" else None,
+            "reviewer": None, "error": "服务重启，自动回退后继续",
+        })
+        log_event("RECOVERED", tid, {"status": status})
+
+
+def change_state(tid, status, **kw):
+    d = {"status": status}
+    d.update(kw)
+    log_event("STATE_CHANGED", tid, d)
+
+
+def pick_executor(task):
+    """按指定人或轮询挑一个空闲且已就绪的 Agent。"""
+    ids = ready_ids()
+    if not ids:
+        return None
+    if task.get("assignee"):
+        aid = task["assignee"]
+        if aid not in ids:
+            return None
+        return aid if BUSY[aid] is None else None
+    start = (len(EVENTS) + sum(1 for t in TASKS.values() if t["status"] == "DONE")) % len(ids)
+    for i in range(len(ids)):
+        aid = ids[(start + i) % len(ids)]
+        if BUSY[aid] is None:
+            return aid
+    return None
+
+
+def build_cmd(agent, prompt, out_file=None):
+    parts = list(agent["cmd_prefix"])
+    mode = agent.get("prompt_via", "arg")
+    if mode == "stdin_arg":
+        parts.append(agent.get("stdin_flag", "-"))
+    else:
+        parts.append(prompt[:4000])
+    if out_file and agent.get("out_flag"):
+        parts.extend([agent["out_flag"], str(out_file)])
+    return subprocess.list2cmdline(parts)
+
+
+def load_local_env():
+    """只从本机 .local.env 读取凭证，绝不写入项目配置或对外发送。"""
+    cfg = {}
+    if LOCAL_ENV_PATH.exists():
+        for line in LOCAL_ENV_PATH.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip()
+    return cfg
+
+
+def load_agents_local():
+    """本机逐 Agent 覆盖配置（key/base/model），不写入 config.json。"""
+    if AGENTS_LOCAL_PATH.exists():
+        try:
+            d = json.loads(AGENTS_LOCAL_PATH.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def save_agents_local(data):
+    AGENTS_LOCAL_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        AGENTS_LOCAL_PATH.chmod(0o600)
+    except Exception:
+        pass
+
+
+def all_local_keys():
+    """收集所有本地 Key，用于错误信息统一脱敏。"""
+    keys = {load_local_env().get("WORKBENCH_API_KEY", "")}
+    for ov in load_agents_local().values():
+        if isinstance(ov, dict) and ov.get("key"):
+            keys.add(ov["key"])
+    return [k for k in keys if k]
+
+
+SECRET_PATTERNS = [
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bbce-v3/[A-Za-z0-9_-]{8,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\btp-[A-Za-z0-9_-]{8,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]+"), "[REDACTED_JWT]"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(?i)(api[\s_-]?key\s*[:：]\s*)\*{2,}[A-Za-z0-9_-]{2,8}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:api[\s_-]?key|access[_-]?token|auth[_-]?token|secret|password|authorization)\s*[:=：]\s*[\"']?)[^\s\"',&}]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([?&](?:key|token|api_key|access_token)=)[^&\s\"']+"), r"\1[REDACTED]"),
+]
+
+
+def sanitize(obj, max_len=4000):
+    """统一脱敏闸门：所有落盘/展示/日志文本必经此处。"""
+    if isinstance(obj, dict):
+        return {str(k): sanitize(v, max_len) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize(x, max_len) for x in obj]
+    if not isinstance(obj, str):
+        return obj
+    s = obj
+    for k in sorted(all_local_keys(), key=len, reverse=True):
+        s = s.replace(k, "[REDACTED]")
+    for pat, repl in SECRET_PATTERNS:
+        s = pat.sub(repl, s)
+    if len(s) > max_len:
+        s = s[:max_len] + "...[TRUNCATED]"
+    return s
+
+
+def redact(text):
+    return sanitize(str(text), 2000)
+
+
+def ai_log(level, event, task_id=None, agent=None, role=None, summary="", **extra):
+    """AI 可读结构化日志：每行一个自包含 JSON，时间戳精确到毫秒，全部脱敏。"""
+    global LOG_SEQ
+    ts = now()
+    rec = {"v": 1, "ts": ts, "epoch_ms": int(datetime.now().astimezone().timestamp() * 1000),
+           "level": level, "event": event, "backend": CFG.get("backend", "cli")}
+    if task_id:
+        rec["task_id"] = task_id
+    if agent:
+        rec["agent"] = agent
+        rec["agent_name"] = AGENT_MAP.get(agent, {}).get("name", agent)
+    if role:
+        rec["role"] = role
+    for k, v in extra.items():
+        if v is not None:
+            rec[k] = sanitize(v, 1200)
+    rec["summary"] = sanitize(str(summary), 600)
+    with LOG_LOCK:
+        LOG_SEQ += 1
+        rec["seq"] = LOG_SEQ
+        with DISK_LOCK:
+            with AI_LOG_PATH.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return rec
+
+
+def ai_log_from_event(rec):
+    """把状态机事件转成 AI 分析友好的标准化日志条目。"""
+    ev, tid, d = rec["event"], rec["task_id"], rec["data"]
+    t = TASKS.get(tid) or {}
+    base = {"task_id": tid, "round": t.get("round"), "title": t.get("title")}
+    if ev == "TASK_CREATED":
+        who = "调度官拆解派发子任务" if d.get("brief_id") else "先生派发任务"
+        ai_log("INFO", ev, tid, summary=f"{who}《{t.get('title', tid)}》",
+               status="QUEUED", result="CREATED", context={**base, "assignee": d.get("assignee"), "brief_id": d.get("brief_id")})
+    elif ev == "STATE_CHANGED":
+        st = d.get("status")
+        lv = "ERROR" if st == "BLOCKED" else ("WARN" if st in ("REWORK_QUEUED", "CANCELLED") else "INFO")
+        res = {"DONE": "PASS", "BLOCKED": "BLOCKED", "REWORK_QUEUED": "REJECT",
+               "CANCELLED": "CANCELLED", "ASSIGNED": "DISPATCHED"}.get(st, st)
+        who = d.get("executor") or d.get("reviewer") or t.get("executor")
+        summary = d.get("error") or f"任务状态流转至 {st}"
+        ai_log(lv, "STATE_" + str(st), tid, agent=who, status=st, result=res,
+               summary=summary, context={**base, "executor": d.get("executor"), "reviewer": d.get("reviewer")})
+    elif ev == "EXEC_DONE":
+        err = (d.get("error") or "").strip()
+        out = (d.get("output") or "").strip()
+        ok = not err
+        ai_log("INFO" if ok else "ERROR", ev, tid, agent=t.get("executor"), role="executor",
+               result="OK" if ok else "ERROR",
+               summary=(err or out)[:400] or "（无产出）",
+               metrics={"output_chars": len(out), "error_chars": len(err)}, context=base)
+    elif ev == "REVIEW_DONE":
+        rv = d.get("review") or {}
+        v = rv.get("verdict")
+        lv = "WARN" if v == "REJECT" else ("ERROR" if v == "UNKNOWN" else "INFO")
+        ai_log(lv, ev, tid, agent=rv.get("reviewer"), role="reviewer", result=v,
+               summary=rv.get("summary") or rv.get("error") or "审核完成",
+               context={**base, "score": rv.get("score"), "issues_count": len(rv.get("issues") or []),
+                        "parse": rv.get("parse"), "reviewer": rv.get("reviewer"), "executor": rv.get("executor")})
+    elif ev == "HUMAN_NOTE":
+        ai_log("INFO", ev, tid, agent="human", role="human", result="NOTE",
+               summary=d.get("text", ""), context={**base, "mentions": d.get("mentions") or []})
+    elif ev == "HUMAN_DECISION":
+        ai_log("INFO", ev, tid, agent="human", role="human", result=d.get("status"),
+               summary=d.get("note") or "人工决策", context=base)
+    elif ev == "BRIEF_CREATED":
+        ai_log("INFO", ev, tid, agent="human", role="human", result="CREATED",
+               summary=d.get("text", ""), context={"brief_id": tid, "status": "DECOMPOSING"})
+    elif ev == "BRIEF_DECOMPOSING":
+        ai_log("INFO", ev, tid, agent=d.get("planner"), role="planner",
+               result="ASSIGNED" if d.get("planner") else "RELEASED",
+               summary="分配拆解官" if d.get("planner") else "释放拆解官单飞锁",
+               context={"brief_id": tid, "planner": d.get("planner")})
+    elif ev == "BRIEF_DECOMPOSED":
+        ai_log("INFO" if not (d.get("questions") or d.get("risk_flags")) else "WARN", ev, tid,
+               agent=d.get("planner"), role="planner", result="DECOMPOSED",
+               summary=d.get("summary", ""),
+               context={"brief_id": tid, "subtask_count": len(d.get("tasks") or []),
+                        "questions": d.get("questions") or [], "risk_flags": d.get("risk_flags") or [],
+                        "assignees": [x.get("assignee") for x in (d.get("tasks") or [])]})
+    elif ev == "BRIEF_HUMAN_ASK":
+        ai_log("WARN", ev, tid, agent="human", role="gate", result="WAITING_HUMAN",
+               summary="; ".join((d.get("questions") or []) + (d.get("risk_flags") or [])) or "需要先生确认",
+               context={"brief_id": tid, "questions": d.get("questions") or [], "risk_flags": d.get("risk_flags") or []})
+    elif ev == "BRIEF_ANSWER":
+        ai_log("INFO", ev, tid, agent="human", role="human", result="ANSWERED",
+               summary=d.get("answer", ""), context={"brief_id": tid, "next_status": d.get("next_status")})
+    elif ev == "BRIEF_STATUS":
+        st = d.get("status")
+        ai_log("WARN" if st in ("WAITING_HUMAN", "CANCELLED") else "INFO", ev, tid, result=st,
+               summary=d.get("reason") or f"需求状态流转至 {st}", context={"brief_id": tid, "status": st})
+    else:
+        ai_log("INFO", ev, tid, summary=json.dumps(d, ensure_ascii=False)[:300], context=base)
+
+
+# ---------- CLI 直连就绪：/login 引导 + reg.exe 放行引导（只做引导，不改安全中心） ----------
+
+def load_cli_state():
+    """先生手动确认的 CLI 就绪项，仅本机布尔状态，绝不含任何凭证。"""
+    if CLI_STATE_PATH.exists():
+        try:
+            d = json.loads(CLI_STATE_PATH.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            pass
+    return {}
+
+
+def cli_login_command():
+    """WorkBuddy CLI 的交互式启动命令（进去后输入 /login）。"""
+    pre = AGENT_MAP.get("codebuddy", {}).get("cmd_prefix", [])
+    if len(pre) >= 2:
+        return '"%s" "%s"' % (pre[0], pre[1])
+    return ""
+
+
+def cli_readiness():
+    """只读汇总 CLI 直连三步就绪状态；不执行 CLI、不读注册表、不碰安全中心。"""
+    st = load_cli_state()
+    backend = CFG.get("backend", "cli")
+    agents = []
+    for a in CFG["agents"]:
+        pre = a.get("cmd_prefix", [])
+        targets = pre[:2] if a["id"] == "codebuddy" and len(pre) >= 2 else pre[:1]
+        agents.append({"id": a["id"], "name": a["name"],
+                       "exe_ok": bool(pre) and all(Path(x).exists() for x in targets),
+                       "exe": pre[0] if pre else ""})
+    steps = [
+        {"key": "reg_allowed", "done": bool(st.get("reg_allowed")),
+         "label": "放行 reg.exe",
+         "where": "安全中心 → 命令安全 → 程序黑名单 → 移除 reg.exe",
+         "why": "WorkBuddy CLI 启动时会读注册表，命中黑名单即被拦截。此项只能由先生在安全中心手动移除，工作台不修改、不重试、不绕过。"},
+        {"key": "logged_in", "done": bool(st.get("logged_in")),
+         "label": "完成 /login", "cmd": cli_login_command(),
+         "why": "在终端运行该命令进入交互界面，输入 /login 登录一次；登录态属于先生的账号，工作台不代登、不保存凭据。"},
+        {"key": "backend_cli", "done": backend == "cli",
+         "label": "切到 CLI 后端",
+         "why": "切到 cli 后 do_execute 走 run_agent → build_cmd → 各 CLI 本体，原生 skill / MCP 由各自 CLI 加载；未配 CLI 命令的 Agent（如豆包）自动不参与派单与互审。"},
+    ]
+    return {"backend": backend, "steps": steps, "agents": agents,
+            "ready": all(x["done"] for x in steps),
+            "login_cmd": cli_login_command(),
+            "note": "两项人工步骤由先生完成并确认；工作台只记录布尔状态，不检测也不修改安全中心配置。"}
+
+
+def launch_cli_login():
+    """在先生桌面新开一个可见终端，进入 codebuddy 交互界面供其输入 /login。"""
+    cmd = cli_login_command()
+    if not cmd:
+        return False, "未找到 WorkBuddy CLI 启动路径"
+    try:
+        if os.name != "nt":
+            return False, "仅 Windows 支持一键拉起"
+        full = 'start "WorkBuddy CLI 登录" cmd /k %s' % cmd
+        subprocess.Popen(full, shell=True, cwd=str(AGENT_MAP["codebuddy"].get("cwd", BASE)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        ai_log("INFO", "CLI_LOGIN_LAUNCH", "", result="OK", summary="已拉起交互式登录终端",
+               context={"cmd": cmd})
+        return True, cmd
+    except Exception as e:
+        return False, "拉起失败：%s（可手动复制命令到终端执行）" % e
+
+
+def effective_api_config(agent_id):
+    """全局默认 + 单 Agent 覆盖；未填字段自动沿用全局。"""
+    env = load_local_env()
+    ov = load_agents_local().get(agent_id) or {}
+    if not isinstance(ov, dict):
+        ov = {}
+    return {
+        "key": ov.get("key") or env.get("WORKBENCH_API_KEY", ""),
+        "base": (ov.get("base") or env.get("WORKBENCH_API_BASE", "https://api.deepseek.com/v1")).rstrip("/"),
+        "model": ov.get("model") or env.get("WORKBENCH_API_MODEL", "deepseek-chat"),
+        "custom": bool(ov.get("key") or ov.get("base") or ov.get("model")),
+        "custom_keys": [k for k in ("key", "base", "model") if ov.get(k)],
+    }
+
+
+def agent_ready(aid):
+    """该 Agent 在当前通道是否真能干活；未就绪者不参与派单 / 互审 / 拆解。"""
+    a = AGENT_MAP.get(aid)
+    if not a:
+        return False
+    if CFG.get("backend") == "cli":
+        return bool(a.get("cmd_prefix"))
+    c = effective_api_config(aid)
+    if not c.get("key"):
+        return False
+    if a.get("requires_own_api"):
+        ov = load_agents_local().get(aid) or {}
+        if not isinstance(ov, dict):
+            return False
+        if a.get("free_tier"):
+            # 免费额度线路也必须有自己的免费 Key，不能拿共用 Key 冒充方舟
+            return bool(str(ov.get("key") or "").strip())
+        return bool(str(ov.get("key") or "").strip() or str(ov.get("base") or "").strip())
+    return True
+
+
+def ready_ids():
+    r = [a["id"] for a in CFG["agents"] if agent_ready(a["id"])]
+    if not r and not LIVE:
+        # DRY-RUN 演示无需真实凭据，降级为全员，保证拆解/派单/互审仍能跑通
+        return [a["id"] for a in CFG["agents"]]
+    return r
+
+
+def ring_next(aid):
+    """沿审核环找下一位在调度池里的 Agent（跳过未接入者，绝不自己审自己）。"""
+    if aid not in RING:
+        return None
+    pool = set(ready_ids())
+    cur, seen = aid, set()
+    for _ in range(len(RING) + 1):
+        cur = RING.get(cur)
+        if not cur or cur == aid or cur in seen:
+            return None
+        seen.add(cur)
+        if cur in pool:
+            return cur
+    return None
+
+
+def agent_ready_note(aid):
+    a = AGENT_MAP.get(aid) or {}
+    if agent_ready(aid):
+        return "已就绪"
+    if CFG.get("backend") == "cli":
+        return "CLI 通道：无对应命令"
+    if a.get("requires_own_api"):
+        if a.get("free_tier"):
+            try:
+                ds = DD.status()
+                if ds.get("window_found") and ds.get("enabled"):
+                    return "桌面版已进群聊；自动派单还需方舟免费 Key"
+            except Exception:
+                pass
+            return "待接入：方舟免费额度，领免费 Key 即用（不收费）"
+        return "待接入：需在 /setup 单独配置专属线路与 Key"
+    return "待接入：缺 API Key"
+
+
+def api_ping(key, base, model):
+    """真实连通测试：返回 (ok, reply_or_error)。"""
+    test = json.dumps({
+        "model": model, "max_tokens": 16,
+        "messages": [{"role": "user", "content": "只回复两个字：可用"}],
+    }).encode("utf-8")
+    req = Request(base.rstrip("/") + "/chat/completions", data=test, headers={
+        "Authorization": "Bearer " + key, "Content-Type": "application/json",
+    }, method="POST")
+    host = urlparse(base).netloc
+    t0 = time.perf_counter()
+    def _log(ok, result, summary, status=None):
+        ai_log("INFO" if ok else "ERROR", "CONFIG_TEST", result=result, summary=summary,
+               duration_ms=int((time.perf_counter() - t0) * 1000),
+               context={"host": host, "model": model, "http_status": status, "key_present": True})
+    try:
+        with urlopen(req, timeout=30) as f:
+            data = json.loads(f.read().decode("utf-8", "replace"))
+        reply = ""
+        for c in data.get("choices") or []:
+            reply += (c.get("message") or {}).get("content") or ""
+        if reply.strip():
+            _log(True, "OK", f"配置连通测试通过：{host} / {model}", 200)
+            return True, reply.strip()[:80]
+        _log(False, "EMPTY", "接口连通但模型返回空内容，请检查模型名", 200)
+        return False, "接口连通但模型返回空内容，请检查模型名"
+    except urllib.error.HTTPError as e:
+        detail = redact(e.read().decode("utf-8", "replace")[:300]).replace(key, "[REDACTED]")
+        msg = f"验证失败（HTTP {e.code}）：{detail}"
+        _log(False, f"HTTP_{e.code}", msg, e.code)
+        return False, msg
+    except Exception as e:
+        msg = "验证失败：" + redact(str(e)[:300]).replace(key, "[REDACTED]")
+        _log(False, "NETWORK_ERROR", msg)
+        return False, msg
+
+
+def call_openai_api_messages(agent, messages):
+    """OpenAI 兼容适配器：支持多轮 tool-use 对话 + 每 Agent 单独模型/线路。"""
+    cfg = effective_api_config(agent["id"])
+    key = cfg["key"]
+    if not key:
+        return 1, "", "尚未配置 API Key，请打开「一键配置」页面填写"
+    body = json.dumps({
+        "model": cfg["model"],
+        "messages": messages,
+        "temperature": 0.3,
+    }).encode("utf-8")
+    req = Request(cfg["base"] + "/chat/completions", data=body, headers={
+        "Authorization": "Bearer " + key,
+        "Content-Type": "application/json",
+    }, method="POST")
+    host = urlparse(cfg["base"]).netloc
+    t0 = time.perf_counter()
+    try:
+        with urlopen(req, timeout=TIMEOUT) as f:
+            data = json.loads(f.read().decode("utf-8", "replace"))
+        text = ""
+        for c in data.get("choices") or []:
+            msg = c.get("message") or {}
+            text += msg.get("content") or ""
+        usage = data.get("usage") or {}
+        metrics = {k: usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens") if usage.get(k) is not None}
+        dur = int((time.perf_counter() - t0) * 1000)
+        ok = bool(text.strip())
+        ai_log("INFO" if ok else "ERROR", "API_CALL", agent=agent["id"],
+               result="OK" if ok else "EMPTY",
+               summary=f"调用 {host} / {cfg['model']} 完成" if ok else "模型返回空内容",
+               duration_ms=dur, metrics=metrics,
+               context={"host": host, "model": cfg["model"], "http_status": 200, "key_present": True})
+        return (0, text.strip(), "") if ok else (1, "", "模型返回空内容")
+    except urllib.error.HTTPError as e:
+        detail = redact(e.read().decode("utf-8", "replace")[:400])
+        dur = int((time.perf_counter() - t0) * 1000)
+        ai_log("ERROR", "API_CALL", agent=agent["id"], result=f"HTTP_{e.code}",
+               summary=detail, duration_ms=dur,
+               context={"host": host, "model": cfg["model"], "http_status": e.code, "key_present": True})
+        return 1, "", f"API HTTP {e.code}：{detail}"
+    except Exception as e:
+        detail = redact(str(e)[:300])
+        dur = int((time.perf_counter() - t0) * 1000)
+        ai_log("ERROR", "API_CALL", agent=agent["id"], result="NETWORK_ERROR",
+               summary=detail, duration_ms=dur,
+               context={"host": host, "model": cfg["model"], "key_present": True})
+        return 1, "", f"API 调用失败：{detail}"
+
+
+def call_openai_api(agent, prompt):
+    """单轮调用（审核 / 拆解复用），保持原有接口不变。"""
+    return call_openai_api_messages(agent, [
+        {"role": "system", "content": agent.get("api_system", "你是一个靠谱的 AI 执行代理。")},
+        {"role": "user", "content": prompt[:12000]},
+    ])
+
+
+def run_agent(agent, prompt, cwd, out_file=None):
+    """统一适配器：返回 (exit_code, stdout, stderr)。"""
+    if not agent.get("cmd_prefix") and CONFIG_PATH.exists():
+        cur_backend = ""
+        try:
+            cur_backend = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("backend", "")
+        except Exception:
+            pass
+        if cur_backend != "api":
+            return 1, "", "%s 未配置 CLI 命令，仅在 API 通道可用" % agent.get("name", "该 Agent")
+    if CONFIG_PATH.exists():
+        try:
+            cur = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if cur.get("backend") == "api":
+                return call_openai_api(agent, prompt)
+        except Exception:
+            pass
+    cmd = build_cmd(agent, prompt, out_file)
+    kwargs = {
+        "shell": True,
+        "cwd": str(cwd),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": TIMEOUT,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+    if agent.get("prompt_via") == "stdin_arg":
+        kwargs["input"] = prompt
+    else:
+        kwargs["stdin"] = subprocess.DEVNULL
+    p = subprocess.run(cmd, **kwargs)
+    text = ""
+    if out_file and Path(out_file).exists():
+        text = Path(out_file).read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        text = (p.stdout or "").strip()
+    return p.returncode, text, (p.stderr or "").strip()
+
+
+# ---------- 工具层：结构化指令 → 本地/联网真实执行 → 成果落盘 ----------
+
+class _TextParser(HTMLParser):
+    """标准库 HTML 正文提取，保持零依赖。"""
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript"):
+            self.skip += 1
+        if tag in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr", "section", "article"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript") and self.skip:
+            self.skip -= 1
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+
+def _html_text(html):
+    p = _TextParser()
+    try:
+        p.feed(html)
+    except Exception:
+        return re.sub(r"<[^>]+>", " ", html)
+    return p.parts and "".join(p.parts) or ""
+
+
+def _safe_url(url):
+    u = urlparse(str(url or "").strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return None, "仅支持 http/https 公开地址"
+    h = u.hostname.lower()
+    if _PRIVATE_HOST.match(h) or h.endswith((".local", ".internal", ".localdomain")):
+        return None, "禁止访问内网/本机地址"
+    if u.username or u.password:
+        return None, "地址不得含凭据"
+    return u.geturl(), ""
+
+
+def _artifact_path(rel, must_exist=False):
+    """把相对路径锁死在 output/ 或 shared/ 内，返回 (Path|None, err)。
+    shared/ 是全 Agent 共享资料区，output/ 是任务交付区，两者都走同一套读写工具。"""
+    rel = str(rel or "").strip().replace("\\", "/")
+    parts = rel.split("/")
+    if (not rel or rel.startswith("/") or ".." in parts or ":" in rel
+            or any(not p or p.startswith(".") for p in parts)):
+        return None, "路径必须是 output/ 或 shared/ 下的相对路径"
+    if parts[0] in ("shared", "output", "attachments"):
+        root = {"shared": SHARED_ROOT, "output": OUTPUT_ROOT,
+                "attachments": ATTACH_ROOT}[parts[0]].resolve()
+        inner = "/".join(parts[1:])
+    else:
+        root, inner = OUTPUT_ROOT.resolve(), rel   # 不带前缀，兼容原有 output/ 写法
+    if not inner:
+        return None, "缺少文件名"
+    p = (root / inner).resolve()
+    try:
+        p.relative_to(root)
+    except ValueError:
+        return None, "路径越界"
+    if p.suffix.lower() not in ARTIFACT_EXT:
+        return None, "不支持的后缀：" + p.suffix
+    if must_exist and not p.is_file():
+        return None, "文件不存在：" + rel
+    return p, ""
+
+
+def _artifact_label(p):
+    """路径 → 带根前缀的展示路径。"""
+    rp = p.resolve()
+    for root, prefix in ((SHARED_ROOT.resolve(), "shared"), (OUTPUT_ROOT.resolve(), "output"),
+                         (ATTACH_ROOT.resolve(), "attachments")):
+        try:
+            return "%s/%s" % (prefix, rp.relative_to(root).as_posix())
+        except ValueError:
+            pass
+    return rp.name
+
+
+def _is_shared(p):
+    try:
+        p.resolve().relative_to(SHARED_ROOT.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+# ---------- 需求附件：文件（含图片）落盘 / 链接校验 / 上下文注入 ----------
+
+def _attach_name(name):
+    """净化附件文件名，返回 (安全 basename, err)。含路径/.. 的原始名直接拒绝，不静默改名。"""
+    raw = str(name or "").strip()
+    if ".." in raw or "/" in raw or "\\" in raw or ":" in raw:
+        return "", "附件名不得含路径或 .."
+    s = raw
+    if not s or s.startswith("."):
+        return "", "附件文件名不合法"
+    s = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._\- ]+", "_", s)[:120]
+    if not s or s.startswith(".") or Path(s).suffix.lower() not in ATTACH_EXT:
+        return "", "不支持的附件类型：" + (Path(s).suffix or "无后缀")
+    return s, ""
+
+
+def _attach_path(rel, must_exist=False):
+    """把相对路径锁死在 attachments/ 内，返回 (Path|None, err)。"""
+    rel = str(rel or "").strip().replace("\\", "/")
+    parts = rel.split("/")
+    if (not rel or rel.startswith("/") or ".." in parts or ":" in rel
+            or any(not p or p.startswith(".") for p in parts)):
+        return None, "附件路径不合法"
+    root = ATTACH_ROOT.resolve()
+    p = (root / rel).resolve()
+    try:
+        p.relative_to(root)
+    except ValueError:
+        return None, "附件路径越界"
+    if p.suffix.lower() not in ATTACH_EXT:
+        return None, "不支持的附件类型"
+    if must_exist and not p.is_file():
+        return None, "附件不存在"
+    return p, ""
+
+
+def save_brief_attachments(bid, items):
+    """base64 附件落盘到 attachments/<需求号>/；返回 (清单, err)。"""
+    if not items:
+        return [], ""
+    if not isinstance(items, list):
+        return [], "attachments 必须是数组"
+    if len(items) > ATTACH_MAX_FILES:
+        return [], "单次最多 %d 个附件" % ATTACH_MAX_FILES
+    staged = []
+    for it in items:
+        if not isinstance(it, dict):
+            return [], "附件项格式错误"
+        name, e = _attach_name(it.get("name"))
+        if e:
+            return [], e
+        raw = str(it.get("content") or "")
+        if raw.startswith("data:") and "," in raw[:120]:
+            raw = raw.split(",", 1)[1]
+        try:
+            data = base64.b64decode(raw, validate=True)
+        except Exception:
+            return [], "附件 %s 不是合法的 base64" % name
+        if not data:
+            return [], "附件 %s 内容为空" % name
+        if len(data) > ATTACH_MAX:
+            return [], "附件 %s 超过 8MB 上限" % name
+        staged.append((name, data))
+    root = ATTACH_ROOT.resolve() / bid
+    rows = []
+    for name, data in staged:
+        p = root / name
+        if p.exists():
+            stem, suf = Path(name).stem, Path(name).suffix
+            p = root / ("%s_%s%s" % (stem, uuid.uuid4().hex[:4], suf))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        rel = p.relative_to(ATTACH_ROOT.resolve()).as_posix()
+        ext = p.suffix.lower()
+        rows.append({"name": p.name, "path": "attachments/" + rel,
+                     "url": "/attachments/" + quote(rel), "size": len(data), "ext": ext,
+                     "kind": "image" if ext in ATTACH_IMG_EXT else
+                             ("text" if ext in ARTIFACT_EXT else "doc"),
+                     "brief_id": bid})
+    return rows, ""
+
+
+def normalize_links(links):
+    """校验链接：仅 http/https 公开地址，禁内网与凭据，去重，上限 10 条。"""
+    if not links:
+        return [], ""
+    if isinstance(links, str):
+        links = [x.strip() for x in re.split(r"[\s,;]+", links) if x.strip()]
+    if not isinstance(links, list):
+        return [], "links 必须是数组"
+    if len(links) > 10:
+        return [], "最多 10 条链接"
+    out = []
+    for u in links:
+        safe, e = _safe_url(u)
+        if e:
+            return [], "链接不合法：%s（%s）" % (str(u)[:80], e)
+        if safe not in out:
+            out.append(safe)
+    return out, ""
+
+
+def list_attachments():
+    root = ATTACH_ROOT.resolve()
+    rows = []
+    if not root.exists():
+        return rows
+    for p in sorted(root.rglob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
+        if p.is_file() and p.suffix.lower() in ATTACH_EXT:
+            rel = p.relative_to(root).as_posix()
+            ext = p.suffix.lower()
+            rows.append({"name": p.name, "path": "attachments/" + rel,
+                         "url": "/attachments/" + quote(rel), "size": p.stat().st_size, "ext": ext,
+                         "kind": "image" if ext in ATTACH_IMG_EXT else
+                                 ("text" if ext in ARTIFACT_EXT else "doc"),
+                         "brief_id": rel.split("/")[0] if "/" in rel else ""})
+    return rows
+
+
+def brief_assets_block(bid):
+    """本需求附件与链接索引，注入拆解/执行/审核上下文。"""
+    b = BRIEFS.get(bid) or {}
+    att, links = b.get("attachments") or [], b.get("links") or []
+    if not att and not links:
+        return ""
+    L = ["\n\n## 本需求附件与链接（先生提交需求时一并给出）"]
+    if att:
+        L.append("附件 %d 份（文本类可用 read_artifact 传 attachments/ 前缀读正文）：" % len(att))
+        for a in att[:10]:
+            L.append("- %s · %.1fKB · %s · %s" % (
+                a.get("path", ""), a.get("size", 0) / 1024,
+                {"image": "图片", "text": "文本", "doc": "文档"}.get(a.get("kind"), "文档"),
+                a.get("url", "")))
+        L.append("图片/文档类只给路径与元信息，模型不能直读图像内容；需要正文请用文本类附件或用 web_fetch 打开链接。")
+    if links:
+        L.append("参考链接 %d 条（用 web_fetch 打开取正文）：" % len(links))
+        for u in links[:10]:
+            L.append("- " + u)
+    return "\n".join(L)
+
+
+def tool_web_fetch(args):
+    """只读 GET 公开网页/API，禁止内网与凭据外带。"""
+    url, e = _safe_url(args.get("url"))
+    if e:
+        return False, e
+    req = Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; AgentWorkbench/1.0)",
+        "Accept": "text/html,application/json,text/plain,*/*",
+    })
+    try:
+        with urlopen(req, timeout=WEB_TIMEOUT) as f:
+            ctype = (f.headers.get("Content-Type") or "").lower()
+            raw = f.read(1500000)
+            final = f.geturl()
+        enc = "utf-8"
+        m = re.search(r"charset=([\w-]+)", ctype)
+        if m:
+            enc = m.group(1)
+        text = raw.decode(enc, errors="replace")
+        if "html" in ctype or text.lstrip()[:200].lower().startswith(("<!doctype", "<html")):
+            text = _html_text(text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        if len(text) > WEB_MAX:
+            text = text[:WEB_MAX] + "\n…[截断]"
+        return True, f"[{final}]\n{text}" if text else "[%s] 页面无可读正文" % final
+    except Exception as ex:
+        return False, "抓取失败：" + redact(str(ex)[:240])
+
+
+def tool_web_search(args):
+    """联网检索：github 引擎走官方 API（稳定、无需 Key），ddg 为通用网页检索。"""
+    q = str(args.get("query", "")).strip()
+    if not q:
+        return False, "缺少 query"
+    engine = str(args.get("engine", "ddg")).lower()
+    if engine == "github":
+        url = "https://api.github.com/search/repositories?q=" + quote(q) + "&sort=stars&order=desc&per_page=8"
+        u, e = _safe_url(url)
+        if e:
+            return False, e
+        try:
+            req = Request(u, headers={"User-Agent": "AgentWorkbench/1.0",
+                                      "Accept": "application/vnd.github+json"})
+            with urlopen(req, timeout=WEB_TIMEOUT) as f:
+                data = json.loads(f.read().decode("utf-8", "replace"))
+            items = data.get("items") or []
+            lines = [f"GitHub 检索「{q}」共 {data.get('total_count', 0)} 条，Top {len(items)}："]
+            lines += [f"{i+1}. {x.get('full_name')} ★{x.get('stargazers_count')} | "
+                      f"{(x.get('description') or '')[:140]} | {x.get('html_url')}"
+                      for i, x in enumerate(items)]
+            return True, "\n".join(lines)[:WEB_MAX]
+        except urllib.error.HTTPError as ex:
+            if ex.code == 403:
+                # 未认证 API 被共享出口限流时，自动降级到公开网页检索
+                ok2, body2 = _ddg("site:github.com " + q)
+                if ok2:
+                    return True, "GitHub API 限流（403），已降级网页检索：\n" + body2[:WEB_MAX]
+            return False, "GitHub 检索失败 HTTP %d：%s" % (ex.code, redact(str(ex)[:160]))
+        except Exception as ex:
+            return False, "GitHub 检索失败：" + redact(str(ex)[:240])
+    return _ddg(q)
+
+
+def _ddg(q):
+    ok, text = tool_web_fetch({"url": "https://html.duckduckgo.com/html/?q=" + quote(q)})
+    if not ok:
+        return False, text
+    body = text.split("\n", 1)[1] if text.startswith("[http") and "\n" in text else text
+    return True, ("检索「%s」：\n%s" % (q, body[:WEB_MAX]))
+
+
+def tool_write_artifact(args):
+    """把成果/共享资料写成文件，路径锁在 output/ 或 shared/ 内，仅白名单后缀。"""
+    if str(args.get("path") or "").strip().replace("\\", "/").startswith("attachments/"):
+        return False, "attachments/ 是先生附件的只读区，交付成果请写 output/ 或 shared/"
+    p, e = _artifact_path(args.get("path"))
+    if e:
+        return False, e
+    content = str(args.get("content", ""))
+    if not content.strip():
+        return False, "content 为空"
+    if len(content.encode("utf-8")) > ARTIFACT_MAX:
+        return False, "内容超过 512KB 上限"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    label = _artifact_label(p)
+    zone = "共享资料（全体 Agent 可见）" if _is_shared(p) else "交付成果"
+    return True, "%s：%s（%d 字节）" % (zone, label, p.stat().st_size)
+
+
+def tool_read_artifact(args):
+    p, e = _artifact_path(args.get("path"), must_exist=True)
+    if e:
+        return False, e
+    text = p.read_text(encoding="utf-8", errors="replace")
+    return True, ("%s：\n%s" % (_artifact_label(p), text[:WEB_MAX]))
+
+
+def tool_list_artifacts(args=None):
+    rows = []
+    for root, prefix in ((SHARED_ROOT.resolve(), "shared"), (OUTPUT_ROOT.resolve(), "output")):
+        if not root.exists():
+            continue
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and p.suffix.lower() in ARTIFACT_EXT:
+                rows.append("%s/%s · %dB" % (prefix, p.relative_to(root).as_posix(), p.stat().st_size))
+    return True, "\n".join(sorted(rows)[:100]) or "（暂无文件）"
+
+
+# ---------- 能力层：各 Agent 自己安装的 skill 与 MCP 工具，由 Agent 自主决定调用 ----------
+
+MCP_INIT = {"protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "AgentWorkbench", "version": "1.0"}}
+
+
+def _cap_sources(agent_id):
+    c = CAP_SOURCES.get(agent_id) or {}
+    dirs = [Path(str(x)).expanduser() for x in (c.get("skill_dirs") or [])]
+    mcp = Path(str(c["mcp_config"])).expanduser() if c.get("mcp_config") else None
+    return dirs, mcp
+
+
+def _parse_mcp_config(path):
+    """WorkBuddy mcp.json / Codex config.toml → {name: 归一 cfg}。只读配置，不打印凭据值。"""
+    out = {}
+    if not path or not Path(path).is_file():
+        return out
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return out
+    if str(path).lower().endswith(".toml"):
+        try:
+            import tomllib
+            data = tomllib.loads(text)
+        except Exception:
+            return out
+        for name, v in (data.get("mcp_servers") or {}).items():
+            if isinstance(v, dict):
+                out[name] = {"type": "stdio", "command": str(v.get("command") or ""),
+                             "args": list(v.get("args") or []), "url": "",
+                             "headers": {}, "env": dict(v.get("env") or {})}
+    else:
+        try:
+            data = json.loads(text)
+        except Exception:
+            return out
+        for name, v in (data.get("mcpServers") or {}).items():
+            if isinstance(v, dict):
+                out[name] = {"type": v.get("type") or ("streamableHttp" if v.get("url") else "stdio"),
+                             "command": str(v.get("command") or ""), "args": list(v.get("args") or []),
+                             "url": str(v.get("url") or ""), "headers": dict(v.get("headers") or {}),
+                             "env": dict(v.get("env") or {})}
+    return out
+
+
+def agent_skills(agent_id):
+    """该 Agent 自己安装的 skill（不读别人的 skill 目录），结果短期缓存。"""
+    ck = ("skills", agent_id)
+    with _CAP_LOCK:
+        hit = _CAP_CACHE.get(ck)
+        if hit and time.time() - hit[0] < CAP_CACHE_TTL:
+            return hit[1]
+    rows = _agent_skills_raw(agent_id)
+    with _CAP_LOCK:
+        _CAP_CACHE[ck] = (time.time(), rows)
+    return rows
+
+
+def _agent_skills_raw(agent_id):
+    dirs, _ = _cap_sources(agent_id)
+    rows = []
+    for root in dirs:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.iterdir()):
+            if not p.is_dir():
+                continue
+            sk = p / "SKILL.md"
+            desc = ""
+            if sk.is_file():
+                try:
+                    for line in sk.read_text(encoding="utf-8", errors="replace").splitlines()[:40]:
+                        s = line.strip()
+                        if s and not s.startswith(("---", "#", "name:", "description:", ">", "|", "```", "-")) and len(s) > 8:
+                            desc = s[:80]
+                            break
+                except Exception:
+                    pass
+            rows.append({"name": p.name, "has_skill": sk.is_file(),
+                         "has_scripts": (p / "scripts").is_dir(), "desc": desc,
+                         "path": str(sk) if sk.is_file() else ""})
+    return rows
+
+
+def agent_mcp(agent_id):
+    ck = ("mcp", agent_id)
+    with _CAP_LOCK:
+        hit = _CAP_CACHE.get(ck)
+        if hit and time.time() - hit[0] < CAP_CACHE_TTL:
+            return hit[1]
+    _, cfg = _cap_sources(agent_id)
+    val = _parse_mcp_config(cfg)
+    with _CAP_LOCK:
+        _CAP_CACHE[ck] = (time.time(), val)
+    return val
+
+
+def _mcp_result_text(res):
+    if not isinstance(res, dict):
+        return str(res)[:WEB_MAX]
+    c = res.get("content")
+    if isinstance(c, list):
+        parts = [str(x.get("text", "")) if isinstance(x, dict) and x.get("type") == "text"
+                 else json.dumps(x, ensure_ascii=False)[:1000] for x in c]
+        return ("\n".join(parts) or json.dumps(res, ensure_ascii=False))[:WEB_MAX]
+    return json.dumps(res, ensure_ascii=False)[:WEB_MAX]
+
+
+def _mcp_stdio(server, steps):
+    """一进程内完成 initialize → initialized → 目标调用，避免会话状态丢失。"""
+    cmd = [str(server.get("command") or "")] + [str(x) for x in (server.get("args") or [])]
+    if not cmd[0]:
+        return [], "未配置 MCP command"
+    env = os.environ.copy()
+    env.update({str(k): str(v) for k, v in (server.get("env") or {}).items()})
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                             env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as ex:
+        return [], "启动 MCP 失败：" + redact(str(ex)[:200])
+    results, err = [], ""
+    try:
+        for i, (method, params, notify) in enumerate(steps, 1):
+            msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+            if not notify:
+                msg["id"] = i
+            p.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            p.stdin.flush()
+            if notify:
+                continue
+            deadline, got = time.time() + MCP_TIMEOUT, None
+            while time.time() < deadline:
+                line = p.stdout.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("id") == i:
+                    got = obj
+                    break
+            if got is None:
+                err = "MCP 无响应：" + method
+                break
+            if "error" in got:
+                err = "MCP 错误：" + str(got["error"])[:300]
+                break
+            results.append(got.get("result") or {})
+    except Exception as ex:
+        err = "MCP 通信异常：" + redact(str(ex)[:200])
+    finally:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+    return results, err
+
+
+def _mcp_http(server, method, params, session_id=None, notify=False):
+    """streamableHttp MCP：仅访问配置里声明的 URL，不走公开网页的 _safe_url 限制。"""
+    url = str(server.get("url") or "")
+    if not url.startswith(("http://", "https://")):
+        return None, "", "未配置 MCP URL"
+    msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if not notify:
+        msg["id"] = 1
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    headers.update({str(k): str(v) for k, v in (server.get("headers") or {}).items()})
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    sid = session_id or ""
+    try:
+        req = Request(url, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"),
+                      headers=headers, method="POST")
+        with urlopen(req, timeout=MCP_TIMEOUT) as f:
+            raw = f.read(600000).decode("utf-8", "replace")
+            sid = f.headers.get("Mcp-Session-Id") or sid
+            ctype = (f.headers.get("Content-Type") or "").lower()
+    except Exception as ex:
+        return None, sid, "MCP HTTP 失败：" + redact(str(ex)[:200])
+    if notify:
+        return {}, sid, ""
+    text = raw
+    if "text/event-stream" in ctype or raw.lstrip().startswith(("event:", "data:")):
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                text = line[5:].strip()
+                break
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None, sid, "MCP 响应无法解析：" + text[:200]
+    if "error" in obj:
+        return None, sid, "MCP 错误：" + str(obj["error"])[:300]
+    return obj.get("result") or {}, sid, ""
+
+
+def mcp_invoke(agent_id, server_name, tool_name=None, arguments=None):
+    servers = agent_mcp(agent_id)
+    sv = servers.get(server_name)
+    if not sv:
+        return False, "本 Agent 未配置 MCP server：%s（可用：%s）" % (server_name, ", ".join(servers) or "无")
+    if not sv.get("url"):
+        steps = [("initialize", MCP_INIT, False), ("notifications/initialized", {}, True)]
+        steps.append(("tools/call", {"name": tool_name, "arguments": arguments or {}}, False)
+                     if tool_name else ("tools/list", {}, False))
+        res, err = _mcp_stdio(sv, steps)
+        if err:
+            return False, err
+        return True, (_mcp_result_text(res[-1]) if tool_name
+                      else json.dumps(res[-1], ensure_ascii=False)[:WEB_MAX])
+    r, sid, err = _mcp_http(sv, "initialize", MCP_INIT)
+    if err:
+        return False, err
+    _mcp_http(sv, "notifications/initialized", {}, sid, notify=True)
+    method = "tools/call" if tool_name else "tools/list"
+    params = {"name": tool_name, "arguments": arguments or {}} if tool_name else {}
+    r, sid, err = _mcp_http(sv, method, params, sid)
+    if err:
+        return False, err
+    return True, (_mcp_result_text(r) if tool_name else json.dumps(r, ensure_ascii=False)[:WEB_MAX])
+
+
+def tool_list_capabilities(args=None):
+    aid = str((args or {}).get("_agent") or "")
+    if aid not in AGENT_MAP:
+        return False, "缺少 Agent 身份"
+    sk, mc = agent_skills(aid), agent_mcp(aid)
+    # MCP 块前置：skill 多的 Agent 也不能把 MCP 清单挤出截断窗口
+    L = ["本 Agent 自有能力（用不用、怎么用由你自主决定）：",
+         "MCP server %d 个（mcp_call 传 server 名；tool_name 留空即列工具）：" % len(mc)]
+    for n, v in mc.items():
+        L.append("- %s · %s%s" % (n, v["type"], (" · " + v["url"][:80]) if v["url"] else ""))
+    L.append("已装 skill %d 个（read_skill 传 skill 名读完整指令）：" % len(sk))
+    for s in sk[:90]:
+        L.append("- %s%s%s" % (s["name"], " · scripts" if s["has_scripts"] else "",
+                               (" · " + s["desc"][:60]) if s["desc"] else ""))
+    return True, "\n".join(L)[:WEB_MAX]
+
+
+def tool_read_skill(args):
+    aid = str(args.get("_agent") or "")
+    name = str(args.get("skill", "")).strip()
+    if not name:
+        return False, "缺少 skill 名"
+    for s in agent_skills(aid):
+        if s["name"] == name and s["path"]:
+            text = Path(s["path"]).read_text(encoding="utf-8", errors="replace")
+            return True, "【skill %s 完整指令】\n%s" % (name, text[:SKILL_MAX])
+    return False, "本 Agent 未装此 skill：%s（先用 list_capabilities 查清单）" % name
+
+
+def tool_mcp_call(args):
+    aid = str(args.get("_agent") or "")
+    server = str(args.get("server", "")).strip()
+    if not server:
+        return False, "缺少 server 名（用 list_capabilities 查清单）"
+    return mcp_invoke(aid, server, str(args.get("tool_name", "")).strip() or None,
+                      args.get("arguments") if isinstance(args.get("arguments"), dict) else {})
+
+
+CAP_TOOLS = ("list_capabilities", "read_skill", "mcp_call")
+
+TOOL_FUNCS = {
+    "list_capabilities": tool_list_capabilities,
+    "read_skill": tool_read_skill,
+    "mcp_call": tool_mcp_call,
+    "web_fetch": tool_web_fetch,
+    "web_search": tool_web_search,
+    "write_artifact": tool_write_artifact,
+    "read_artifact": tool_read_artifact,
+    "list_artifacts": tool_list_artifacts,
+}
+
+TOOL_SPECS = [
+    {"name": "list_capabilities", "desc": "列出本 Agent 自己安装的 skill 与 MCP server 全清单", "args": "{}"},
+    {"name": "read_skill", "desc": "读取某个已装 skill 的 SKILL.md 完整指令，自己决定怎么照做", "args": '{"skill":"skill目录名"}'},
+    {"name": "mcp_call", "desc": "调用本 Agent 的 MCP 工具；tool_name 留空则列出该 server 的工具", "args": '{"server":"server名","tool_name":"工具名","arguments":{}}'},
+    {"name": "web_fetch", "desc": "抓取公开网页或 API 的正文", "args": '{"url":"https://..."}'},
+    {"name": "web_search", "desc": "联网检索（engine=github 按 Star 查仓库；默认 ddg 查网页）", "args": '{"query":"...","engine":"github"}'},
+    {"name": "write_artifact", "desc": "写交付成果（output/ 前缀）或写共享资料（shared/ 前缀，全体 Agent 立即可读）", "args": '{"path":"shared/资料名.md","content":"全文"}'},
+    {"name": "read_artifact", "desc": "读取已有成果或共享资料全文，支持 output/ 与 shared/ 前缀", "args": '{"path":"shared/资料名.md"}'},
+    {"name": "list_artifacts", "desc": "列出全部成果与共享资料", "args": "{}"},
+]
+
+
+def tool_prompt():
+    if not TOOLS_ENABLED:
+        return ""
+    lines = [
+        "\n\n## 工具与能力（真实执行，由你自主决定）",
+        "怎么处理这项任务由你自己决定：可以直接作答，也可以查资料、用自己装的 skill、调 MCP 工具，或组合使用。",
+        "决定要用工具时，本轮只输出一个 JSON 对象（不要输出其他文字）：",
+        '{"tool":"工具名","args":{...}}',
+        "工作台会真实执行并把结果回填给你，之后你再输出最终正文。可用工具：",
+    ]
+    lines += ["- %s：%s；args %s" % (s["name"], s["desc"], s["args"]) for s in TOOL_SPECS]
+    lines += ["自主决策：先看【本 Agent 自有能力】摘要，需要细节用 list_capabilities；"
+              "想按某个 skill 的流程做就 read_skill 读完整指令；MCP 工具用 mcp_call（先 tool_name 留空看有哪些工具）。"
+              "工作台不替你规定流程，也不会替你选择。",
+              "路径规则：shared/ = 共享资料区（先生给的资料、可复用结论）；"
+              "attachments/ = 先生提需求时附带的原始资料（只读，文本类用 read_artifact 传 attachments/... 读正文）；"
+              "output/ 或不带前缀 = 本任务交付区。仅白名单后缀（.md/.html/.json/.csv/.svg/.txt/.yaml/.xml）。",
+              "附件纪律：【本需求附件与链接】列出先生随需求附上的文件与链接；链接用 web_fetch 打开取正文，"
+              "图片/文档类只给路径与元信息，模型不能直读图像内容，不要假装看过。",
+              "共享纪律：【团队共享上下文】里已直接给出共享资料正文，直接沿用即可，不要重复造已有资料；"
+              "正文被截断或未注入的那几份，用 read_artifact 传 shared/... 取全文。"
+              "产出可复用的新知识时写入 shared/，全体 Agent 与先生立即可见。",
+              "约束：禁止内网地址与外发动作；同类检索不要重复调用；"
+              "不需要工具时直接输出最终正文（不要输出 JSON）。"]
+    return "\n".join(lines)
+
+
+def parse_tool_call(text):
+    """从模型输出里解析工具指令，容忍 fenced code block 与前后缀文字。"""
+    s = (text or "").strip()
+    if not s:
+        return None
+    cands = re.findall(r"```(?:json)?\s*([\s\S]*?)```", s) + [s]
+    for c in cands:
+        c = c.strip()
+        if not c.startswith("{"):
+            i = c.find("{")
+            if i < 0:
+                continue
+            c = c[i:]
+        try:
+            obj = json.loads(c)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("tool"), str):
+            return {"tool": obj["tool"].strip(),
+                    "args": obj.get("args") if isinstance(obj.get("args"), dict) else {}}
+    return None
+
+
+def execute_tool(name, args, tid=None, executor_id=None):
+    """唯一工具执行入口：去重缓存 + 联网节流 + 结构化日志 + 群聊署名播报。"""
+    t0 = time.perf_counter()
+    args = args if isinstance(args, dict) else {}
+    if name in CAP_TOOLS:
+        args = dict(args, _agent=executor_id or "")   # 能力清单按 Agent 隔离，绝不串用别人的 skill/MCP
+    key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
+    readonly = name in ("web_fetch", "web_search", "read_artifact", "list_artifacts",
+                        "list_capabilities", "read_skill")
+    cached = False
+    if readonly:
+        with TOOL_CACHE_LOCK:
+            hit = TOOL_CACHE.get(key)
+            if hit and time.time() - hit[0] < TOOL_CACHE_TTL:
+                ok, text, cached = hit[1], hit[2], True
+    if not cached:
+        web = name in ("web_fetch", "web_search")
+        if web:
+            with TOOL_CACHE_LOCK:
+                wait = TOOL_MIN_GAP - (time.time() - _LAST_WEB_TS[0])
+            if wait > 0:
+                time.sleep(min(wait, 3.0))
+        fn = TOOL_FUNCS.get(name)
+        if not fn:
+            ok, text = False, "未知工具：%s（可用：%s）" % (name, ", ".join(TOOL_FUNCS))
+        else:
+            try:
+                ok, text = fn(args)
+            except Exception as ex:
+                ok, text = False, "工具异常：" + redact(str(ex)[:240])
+        text = redact(str(text))[:WEB_MAX + 600]
+        if web:
+            with TOOL_CACHE_LOCK:
+                _LAST_WEB_TS[0] = time.time()
+        if readonly:
+            with TOOL_CACHE_LOCK:
+                TOOL_CACHE[key] = (time.time(), ok, text)
+    dur = int((time.perf_counter() - t0) * 1000)
+    ai_log("INFO" if ok else "WARN", "TOOL_CALL", tid, agent=executor_id, role="tool",
+           result="OK" if ok else "FAIL",
+           summary="%s%s · %s" % (name, "（缓存）" if cached else "", text[:180]),
+           duration_ms=dur,
+           context={"tool": name, "args": sanitize(args, 1200), "ok": ok,
+                    "cached": cached, "output_chars": len(text)})
+    if tid:
+        post_chat(executor_id or "scheduler", "tool", tid,
+                  "%s %s%s：%s" % (name, "成功" if ok else "失败",
+                                  "（缓存）" if cached else "", text[:260]), [], role="工具")
+    if ok and name == "write_artifact":
+        p, pe = _artifact_path(args.get("path"))
+        if p and _is_shared(p):
+            who = executor_id or "scheduler"
+            label, size = _artifact_label(p), p.stat().st_size
+            log_shared(who, label, size)
+            post_chat(who, "shared", tid or "GLOBAL",
+                      "共享资料 %s（%d 字节）· 全体 Agent 可读" % (label, size), [], role="共享")
+    return ok, text
+
+
+def auto_artifact(tid, text, bid=None, round_no=1):
+    """保底：任务最终文字产出按轮次落盘，不覆盖历史版本。"""
+    if not (text or "").strip():
+        return ""
+    folder = bid or "standalone"
+    name = re.sub(r"[^A-Za-z0-9_-]", "", tid) or uuid.uuid4().hex[:8]
+    rel = "%s/%s_R%d.md" % (folder, name, round_no)
+    ok, res = tool_write_artifact({"path": rel, "content": text[:ARTIFACT_MAX // 2]})
+    if not ok:
+        return ""
+    ai_log("INFO", "ARTIFACT_SAVED", tid, agent="scheduler", role="tool", result="OK",
+           summary="产出落盘 output/" + rel, context={"path": "output/" + rel})
+    return "output/" + rel
+
+
+ARTIFACT_CT = {
+    ".html": "text/html; charset=utf-8", ".md": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8", ".json": "application/json; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8", ".svg": "image/svg+xml",
+    ".xml": "application/xml; charset=utf-8", ".yaml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+}
+
+# 需求附件：图片 / 文本 / PDF，单文件与单次数量都设上限
+ATTACH_EXT = ARTIFACT_EXT | {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".pdf"}
+ATTACH_CT = dict(ARTIFACT_CT, **{
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".pdf": "application/pdf",
+})
+ATTACH_IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
+ATTACH_MAX = 8 * 1024 * 1024
+ATTACH_MAX_FILES = 5
+MAX_BODY = 24 * 1024 * 1024
+
+
+def list_artifacts():
+    """成果 + 共享资料统一清单；path 带 output/ 或 shared/ 前缀，可直接用于 /artifacts/。"""
+    rows = []
+    for root, prefix in ((OUTPUT_ROOT.resolve(), "output"), (SHARED_ROOT.resolve(), "shared")):
+        if not root.exists():
+            continue
+        files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in ARTIFACT_EXT]
+        for p in sorted(files, key=lambda x: x.stat().st_mtime, reverse=True):
+            rel = p.relative_to(root).as_posix()
+            parts = rel.split("/")
+            stem = re.sub(r"_R\d+$", "", re.sub(r"\.[^.]+$", "", parts[-1]))
+            rows.append({
+                "path": prefix + "/" + rel, "name": parts[-1], "scope": prefix,
+                "brief_id": parts[0] if prefix == "output" and len(parts) > 1 else "",
+                "task_id": stem if prefix == "output" and stem.startswith("T-") else "",
+                "size": p.stat().st_size,
+                "mtime": datetime.fromtimestamp(p.stat().st_mtime).astimezone().isoformat(timespec="seconds"),
+                "ext": p.suffix.lower(),
+            })
+    rows.sort(key=lambda x: x["mtime"], reverse=True)
+    return rows
+
+
+# ---------- 共享资料层：文件、上下文、贡献记录，全体 Agent 共用 ----------
+
+def log_shared(who, label, size):
+    """共享资料写入记入 append-only 账本，重启后可回放贡献者。"""
+    rec = {"ts": now(), "from": who, "path": label, "size": size}
+    with DISK_LOCK:
+        with SHARED_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    ai_log("INFO", "SHARED_WRITE", None, agent=who, role="shared", result="OK",
+           summary="共享资料 " + label, context={"path": label, "size": size})
+
+
+def shared_contributions():
+    rows = []
+    if not SHARED_PATH.exists():
+        return rows
+    for line in SHARED_PATH.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            pass
+    return rows
+
+
+def list_shared_files():
+    """共享资料清单：路径、大小、时间、贡献者、首行摘要。"""
+    root = SHARED_ROOT.resolve()
+    contrib = {}
+    for r in shared_contributions():
+        contrib[r.get("path")] = r.get("from")
+    rows = []
+    if root.exists():
+        for p in sorted(root.rglob("*")):
+            if not (p.is_file() and p.suffix.lower() in ARTIFACT_EXT):
+                continue
+            label = _artifact_label(p)
+            try:
+                head = p.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            except Exception:
+                head = []
+            preview = re.sub(r"\s+", " ", (head[0] if head else "")).lstrip("#> -*`")[:SHARED_PREVIEW]
+            rows.append({
+                "path": label, "name": p.name, "size": p.stat().st_size,
+                "mtime": datetime.fromtimestamp(p.stat().st_mtime).astimezone().isoformat(timespec="seconds"),
+                "from": contrib.get(label, "human"), "preview": preview,
+            })
+    rows.sort(key=lambda x: x["mtime"], reverse=True)
+    return rows
+
+
+def _sender_label(who):
+    if who in AGENT_MAP:
+        return AGENT_MAP[who]["name"]
+    return {"human": "先生", "scheduler": "调度器", "system": "调度器"}.get(who, who or "系统")
+
+
+def short_line(s, n):
+    return re.sub(r"\s+", " ", str(s or "")).strip()[:n]
+
+
+def shared_context_block(task=None, full=False, agent_id=None):
+    """每次执行/审核/拆解前自动注入的团队共享上下文。
+    full=True 用于执行阶段：把共享资料正文直接注入，不靠模型主动调 read_artifact。
+    审核/拆解用 full=False（只要索引），省 token。
+    """
+    if not SHARED_CONTEXT:
+        return ""
+    L = ["\n\n## 团队共享上下文（全体 Agent 共用，可直接复用）"]
+    if agent_id and CAP_AUTO_DECIDE and agent_id in AGENT_MAP:
+        sk, mc = agent_skills(agent_id), agent_mcp(agent_id)
+        L.append("本 Agent 自有能力：已装 skill %d 个、MCP server %d 个（%s）。"
+                 "用 list_capabilities 看清单、read_skill 读完整指令、mcp_call 调 MCP 工具；"
+                 "是否使用、怎么用由你自主决定。" % (
+                     len(sk), len(mc), ", ".join(list(mc)[:8]) or "无"))
+    sf = list_shared_files()
+
+    # 1. 共享资料正文：执行阶段自动注入，最优先，且有独立限额
+    if full and sf:
+        blk = ["共享资料正文（已自动注入；要更多细节再用 read_artifact）："]
+        for f in sf[:SHARED_INJECT_FILES]:
+            p, e = _artifact_path(f["path"], must_exist=True)
+            if not p:
+                continue
+            try:
+                body = p.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                continue
+            if len(body) > SHARED_INJECT_CHARS:
+                body = body[:SHARED_INJECT_CHARS] + "\n…[本份已截断，需全文用 read_artifact]"
+            blk.append("\n【%s｜贡献者 %s】\n%s" % (f["path"], _sender_label(f["from"]), body))
+        if len(blk) > 1:
+            L += blk
+
+    # 2. 共享资料索引（磁盘目录为准，不受群聊窗口影响）
+    if sf:
+        L.append("共享资料 %d 份（用 read_artifact 传 shared/... 取全文）：" % len(sf))
+        for f in sf[:SHARED_MAX_FILES]:
+            L.append("- %s · %.1fKB · %s · %s" % (
+                f["path"], f["size"] / 1024, _sender_label(f["from"]), f["preview"]))
+    else:
+        L.append("共享资料：暂无。可复用的结论/资料请写进 shared/ 供全体 Agent 使用。")
+
+    # 3. 共享动态：从更大窗口单独保留，不被普通刷屏挤出 12 条限制
+    shared_notes = [m for m in MESSAGES[-400:] if m.get("kind") == "shared"][-SHARED_KEEP_LINES:]
+    if shared_notes:
+        L.append("共享动态（近期写入，全体可见）：")
+        for m in shared_notes:
+            L.append("- %s：%s" % (_sender_label(m.get("from")), short_line(m.get("text"), 200)))
+
+    # 本需求附件与链接（先生提需求时附带，优先级高于通用成果/群聊要点）
+    if task and task.get("brief_id"):
+        assets = brief_assets_block(task["brief_id"])
+        if assets:
+            L.append(assets.strip())
+
+    arts = [a for a in list_artifacts() if a["scope"] == "output"]
+    if arts:
+        L.append("已有交付成果（read_artifact 可读）：")
+        for a in arts[:12]:
+            L.append("- %s · %s" % (a["path"], a["task_id"] or a["brief_id"] or ""))
+    picks = [m for m in MESSAGES[-80:]
+             if m.get("kind") != "shared" and
+             (m.get("from") == "human" or m.get("kind") in
+              ("brief", "note", "plan", "gate", "pass", "reject", "review"))]
+    if picks:
+        L.append("群聊近期要点：")
+        for m in picks[-SHARED_CHAT_LINES:]:
+            L.append("- %s：%s" % (_sender_label(m.get("from")), short_line(m.get("text"), 140)))
+    if task and task.get("brief_id"):
+        sibs = [x for x in TASKS.values()
+                if x.get("brief_id") == task["brief_id"] and x["id"] != task["id"] and x.get("output")]
+        if sibs:
+            L.append("本需求其他任务的产出（避免重复劳动，直接沿用）：")
+            for x in sibs[:4]:
+                L.append("- [%s] %s：%s" % (x["status"], x["title"], short_line(x["output"], 420)))
+    txt = "\n".join(L)
+    if len(txt) > SHARED_CTX_MAX:
+        txt = txt[:SHARED_CTX_MAX] + "\n…[共享上下文已截断]"
+    return txt
+
+
+def notes_block(task):
+    notes = task.get("notes") or []
+    return ("\n【群聊中先生补充的要求】\n" + "\n".join("- " + n for n in notes[-5:])) if notes else ""
+
+
+def review_prompt(task, executor_id, reviewer_id):
+    ex = AGENT_MAP[executor_id]["name"]
+    rv = AGENT_MAP[reviewer_id]["name"]
+    return (
+        f"你是审核官 {rv}，负责审核由 {ex} 完成的任务。不要自己动手改文件，只做审核判断。\n\n"
+        f"【任务标题】{task['title']}\n"
+        f"【任务要求】{task['description'] or task['title']}{notes_block(task)}\n"
+        f"【执行轮次】第 {task['round']} 轮\n"
+        f"【执行者产出】\n{task['output'][:12000]}\n"
+        + shared_context_block(task) + "\n\n"
+        + "请严格只输出一个 JSON 对象，不要 Markdown 代码块、不要其他文字：\n"
+        '{"verdict":"PASS或REJECT","score":0到100的整数,"issues":["具体问题列表"],"summary":"一句话结论"}\n'
+        "判定标准：是否真正完成任务、有无明显错误或遗漏、产出是否可交付，以及是否复用了共享资料。有实质问题就 REJECT。"
+    )
+
+
+def parse_verdict(text):
+    m = re.search(r"\{[\s\S]*?\}", text or "")
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            v = str(obj.get("verdict", "")).upper()
+            if v in ("PASS", "REJECT"):
+                return {
+                    "verdict": v,
+                    "score": obj.get("score"),
+                    "issues": obj.get("issues", []),
+                    "summary": obj.get("summary", ""),
+                    "parse": "json",
+                }
+        except Exception:
+            pass
+    low = (text or "").upper()
+    if "REJECT" in low and "PASS" not in low:
+        return {"verdict": "REJECT", "score": None, "issues": [], "summary": text[:400], "parse": "keyword", "needs_human": True}
+    if "PASS" in low and "REJECT" not in low:
+        return {"verdict": "PASS", "score": None, "issues": [], "summary": text[:400], "parse": "keyword", "needs_human": True}
+    return {"verdict": "UNKNOWN", "score": None, "issues": [], "summary": text[:400], "parse": "failed", "needs_human": True}
+
+
+def execute_with_tools(tid, agent, prompt):
+    """action/observation 循环：模型出工具指令 → 工作台真实执行 → 结果回填 → 最终正文。"""
+    sys_base = (agent.get("api_system", "你是一个靠谱的 AI 执行代理。")
+                + shared_context_block(TASKS.get(tid), full=True, agent_id=agent["id"]))
+    msgs = [
+        {"role": "system", "content": sys_base + tool_prompt()},
+        {"role": "user", "content": prompt[:12000]},
+    ]
+    for step in range(MAX_TOOL_STEPS + 1):
+        rc, text, e = call_openai_api_messages(agent, msgs)
+        if rc != 0 or not text:
+            return 1, "", e or "模型无有效返回"
+        call = parse_tool_call(text) if step < MAX_TOOL_STEPS else None
+        if not call:
+            if step == MAX_TOOL_STEPS and parse_tool_call(text):
+                # 额度耗尽仍输出工具指令：去掉工具说明，强制再要一次纯正文
+                clean = [dict(x) for x in msgs]
+                clean[0] = {"role": "system", "content": sys_base}
+                clean.append({"role": "user", "content":
+                              "工具额度已用尽，禁止再输出 JSON 工具指令。请直接基于已有结果输出最终正文。"})
+                rc2, text2, e2 = call_openai_api_messages(agent, clean)
+                if rc2 == 0 and text2 and not parse_tool_call(text2):
+                    return 0, text2.strip(), ""
+            return 0, text.strip(), ""
+        ok, res = execute_tool(call["tool"], call["args"], tid, agent["id"])
+        msgs.append({"role": "assistant", "content": text})
+        msgs.append({"role": "user", "content":
+                     "[工具 %s 执行结果]\n%s\n\n%s" % (
+                         call["tool"], res,
+                         "工具额度已用尽，请直接输出最终正文。" if step >= MAX_TOOL_STEPS - 1
+                         else "剩余工具额度 %d 次；请基于真实结果输出最终正文，仍需工具则继续只输出一个 JSON 工具指令。" % (MAX_TOOL_STEPS - step - 1))})
+    return 1, "", "工具调用步数超限"
+
+
+def do_execute(tid, executor_id):
+    t = TASKS[tid]
+    agent = AGENT_MAP[executor_id]
+    t0 = time.perf_counter()
+    try:
+        if LIVE:
+            prompt = (t["description"] or t["title"]) + notes_block(t)
+            if TOOLS_ENABLED and CFG.get("backend") == "api":
+                rc, out, err = execute_with_tools(tid, agent, prompt)
+            else:
+                rc, out, err = run_agent(agent, prompt + shared_context_block(t, full=True, agent_id=executor_id), agent.get("cwd", BASE))
+            if rc != 0 or not out:
+                err_tail = err[-2000:] or f"exit={rc}，无有效产出"
+                hint = ""
+                if re.search(r"Authentication required|/login|MISSING_CREDENTIAL|API key|unauthorized", err_tail, re.I):
+                    hint = ("（CLI 登录/凭据未就绪：到 /setup 完成「放行 reg.exe」与「/login」两步，"
+                            "或切回 API 通道；详见配置页『CLI 直连就绪』）")
+                elif re.search(r"404 Not Found|ResourceNotFound|unexpected status", err_tail, re.I):
+                    hint = "（模型提供方接口不可用，请检查该 CLI 的模型配置）"
+                log_event("EXEC_DONE", tid, {"output": out[:20000], "error": err_tail})
+                ai_log("ERROR", "AGENT_EXEC", tid, agent=executor_id, role="executor",
+                       result="ERROR", summary=err_tail[:300],
+                       duration_ms=int((time.perf_counter() - t0) * 1000),
+                       context={"round": t["round"], "exit_code": rc})
+                with LOCK:
+                    if TASKS[tid]["status"] == "ASSIGNED":
+                        change_state(tid, "BLOCKED", error=f"{agent['name']} 执行失败（exit={rc}）{hint}，需人工处理")
+                        hold_brief_for_task(tid)
+                return
+        else:
+            out = (f"[DRY-RUN] {agent['name']} 完成「{t['title']}」第 {t['round']} 轮执行。"
+                   f"产出摘要：已按任务要求给出方案与可检查的交付要点。")
+            err = ""
+        artifact = auto_artifact(tid, out, t.get("brief_id"), t.get("round", 1)) if (LIVE and out) else ""
+        log_event("EXEC_DONE", tid, {"output": out[:20000], "error": err[-2000:], "artifact": artifact})
+        ai_log("INFO", "AGENT_EXEC", tid, agent=executor_id, role="executor",
+               result="OK", summary=out[:300],
+               duration_ms=int((time.perf_counter() - t0) * 1000),
+               context={"round": t["round"], "mode": "dry-run" if not LIVE else "live",
+                        "artifact": artifact})
+    except Exception as e:
+        log_event("EXEC_DONE", tid, {"output": "", "error": str(e)})
+        ai_log("ERROR", "AGENT_EXEC", tid, agent=executor_id, role="executor",
+               result="EXCEPTION", summary=str(e),
+               duration_ms=int((time.perf_counter() - t0) * 1000), context={"round": t["round"]})
+        with LOCK:
+            if TASKS[tid]["status"] == "ASSIGNED":
+                change_state(tid, "BLOCKED", error=f"{agent['name']} 调用异常：{e}")
+                hold_brief_for_task(tid)
+        return
+    with LOCK:
+        if TASKS[tid]["status"] == "ASSIGNED":
+            rv = ring_next(executor_id)
+            if rv:
+                change_state(tid, "REVIEW_WAIT", executor=executor_id, reviewer=rv)
+            else:
+                log_event("REVIEW_DONE", tid, {"review": {
+                    "verdict": "PASS", "score": 80, "issues": [],
+                    "summary": "审核环内暂无其他已就绪 Agent，跳过互审自动闭环",
+                    "reviewer": "", "executor": executor_id, "round": t["round"]}})
+                change_state(tid, "DONE", reviewer="", error="")
+
+
+def do_review(tid, executor_id, reviewer_id):
+    t = TASKS[tid]
+    agent = AGENT_MAP[reviewer_id]
+    t0 = time.perf_counter()
+    try:
+        if LIVE:
+            rc, out, err = run_agent(agent, review_prompt(t, executor_id, reviewer_id), agent.get("cwd", BASE))
+            if agent.get("out_flag") and '"verdict"' not in out:
+                errs = []
+                for line in out.splitlines():
+                    try:
+                        obj = json.loads(line)
+                        if obj.get("type") == "error":
+                            errs.append(str(obj.get("message", "")))
+                    except Exception:
+                        pass
+                if errs:
+                    err = (" | ".join(errs) + " | " + err).strip(" |")
+            verdict = parse_verdict(out)
+            if verdict["verdict"] == "UNKNOWN":
+                verdict["error"] = err[-1000:]
+        else:
+            # 演示闭环：第 1 轮故意封驳一次，第 2 轮放行
+            if t["round"] == 1:
+                verdict = {
+                    "verdict": "REJECT", "score": 62,
+                    "issues": ["产出缺少可验证的验收标准，请补充具体检查项与交付物"],
+                    "summary": "方向正确但交付不完整，封驳返工", "parse": "dry-run",
+                }
+            else:
+                verdict = {
+                    "verdict": "PASS", "score": 92,
+                    "issues": [],
+                    "summary": "已补齐验收标准，符合交付要求", "parse": "dry-run",
+                }
+    except Exception as e:
+        verdict = {"verdict": "UNKNOWN", "issues": [], "summary": str(e), "parse": "exception", "needs_human": True}
+    log_event("REVIEW_DONE", tid, {"review": dict(verdict, reviewer=reviewer_id, executor=executor_id, round=t["round"])})
+    v = verdict.get("verdict")
+    ai_log("INFO" if v == "PASS" else ("WARN" if v == "REJECT" else "ERROR"),
+           "AGENT_REVIEW", tid, agent=reviewer_id, role="reviewer", result=v,
+           summary=str(verdict.get("summary") or verdict.get("error") or "")[:300],
+           duration_ms=int((time.perf_counter() - t0) * 1000),
+           context={"round": t["round"], "score": verdict.get("score"), "issues_count": len(verdict.get("issues") or [])})
+    with LOCK:
+        if TASKS[tid]["status"] != "REVIEWING":
+            return
+        if verdict["verdict"] == "PASS" and not verdict.get("needs_human"):
+            change_state(tid, "DONE", reviewer=reviewer_id, error="")
+        elif verdict["verdict"] == "REJECT" and t["round"] < MAX_ROUNDS and not verdict.get("needs_human"):
+            change_state(tid, "REWORK_QUEUED", executor=None, reviewer=None, round=t["round"] + 1,
+                         assignee=executor_id, error=f"被 {AGENT_MAP[reviewer_id]['name']} 封驳，打回返工")
+        else:
+            reason = "审核格式无法解析" if verdict["verdict"] == "UNKNOWN" else "达到最大返工轮次" if verdict["verdict"] == "REJECT" else "审核未通过"
+            change_state(tid, "BLOCKED", reviewer=reviewer_id, error=f"{reason}，触发人工闸门")
+            hold_brief_for_task(tid)
+
+
+# ---------- 需求自治编排：先生只提需求，Agent 群里拆解 / 派单 / 互审 / 卡住问人 ----------
+
+SENSITIVE_RE = re.compile(
+    r"(删除|清空|格式化|覆盖).{0,12}(文件|目录|磁盘|照片|桌面|下载|个人)|"
+    r"(发邮件|发消息|发送|公开|分享|发布|上线|部署|推到|提交到)\s*(给|到|上)?\s*(外部|网上|群|客户|生产|github|社交)|"
+    r"(付款|支付|下单|购买|转账|充值|花钱)|"
+    r"(读取|导出|打印|泄露).{0,10}(密钥|密码|token|api.?key|凭证)|"
+    r"(rm\s+-rf|del\s+/[sq]|format\s+[a-z]:)",
+    re.I,
+)
+
+
+def plan_prompt(text, answer="", bid=""):
+    pool = ready_ids()
+    ids = "/".join(pool)
+    return (
+        f"你是 {len(pool)} Agent 工作台的调度官，负责把先生的需求拆成可执行的子任务，并分派给已就绪的 Agent。\n"
+        f"可选执行者 ID（必须从中选，或留空由系统轮询）：{ids}。\n"
+        "互审规则：每个子任务完成后由环里的下一位 Agent 审核；一个 Agent 同时只能占一项任务，所以尽量把子任务均衡分给不同 Agent。\n\n"
+        f"【先生提出的需求】{text[:4000]}\n"
+        + brief_assets_block(bid) + "\n"
+        + (f"【先生此前答复】{answer[:2000]}\n" if answer else "")
+        + shared_context_block() + "\n"
+        + "\n请严格只输出一个 JSON 对象，不要 Markdown 代码块、不要其他文字：\n"
+        '{"need_clarification": false, "questions": [], "risk_flags": [], '
+        '"summary": "一句话拆解说明", "tasks": [{"title": "简短任务名", '
+        f'"description": "具体要做什么、交付什么", "assignee": "{ids} 或空", '
+        '"acceptance": "可检查的验收标准", "depends_on": [], "priority": "normal"}]}\n'
+        "规则：\n"
+        "1. 拆成 1~5 个可由单个 Agent 一次完成并交付文字结果的子任务，不要自己写答案。\n"
+        "1b. depends_on 填前面子任务的序号（从 1 开始，如 [1] 表示等第 1 项通过互审后再做）；无依赖填 []。priority 填 critical/high/normal/low。\n"
+        "2. 需求有歧义、缺关键参数（目标/范围/格式/口径）或互相矛盾时，need_clarification 设 true，questions 写要问先生的问题，tasks 留空。\n"
+        "3. 只要涉及对外发送/公开部署/删除个人文件/花钱/使用私密凭证，就在 risk_flags 里写明具体风险点，请先生确认后再执行。\n"
+        "4. 每个子任务 description 里写清「不要读写无关文件」，acceptance 要可验证。"
+    )
+
+
+def parse_plan(text):
+    """容忍模型带前后缀，提取首个合法 JSON 对象。"""
+    m = re.search(r"\{[\s\S]*\}", text or "")
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            raw = obj.get("tasks") or []
+            tasks = []
+            valid_ids = set(ready_ids())
+            for x in raw[:6]:
+                if not isinstance(x, dict):
+                    continue
+                title = str(x.get("title") or "").strip()
+                if not title:
+                    continue
+                desc = str(x.get("description") or "").strip()
+                acc = str(x.get("acceptance") or "").strip()
+                if acc:
+                    desc = (desc + "\n【验收标准】" + acc).strip()
+                assignee = str(x.get("assignee") or "").strip()
+                if assignee not in valid_ids:
+                    assignee = None
+                deps = []
+                for n in (x.get("depends_on") or []):
+                    try:
+                        n = int(n)
+                        if 1 <= n <= len(raw):
+                            deps.append(n)
+                    except Exception:
+                        pass
+                pr = str(x.get("priority") or "normal").strip().lower()
+                if pr not in PRIORITY_RANK:
+                    pr = "normal"
+                tasks.append({"title": title[:120], "description": desc[:3000],
+                              "assignee": assignee, "depends_on": deps, "priority": pr})
+            qs = [str(q).strip() for q in (obj.get("questions") or []) if str(q).strip()][:6]
+            flags = [str(f).strip() for f in (obj.get("risk_flags") or []) if str(f).strip()][:6]
+            need = bool(obj.get("need_clarification")) or bool(qs) or bool(flags)
+            if need or tasks:
+                return {"need_human": need, "questions": qs, "risk_flags": flags,
+                        "summary": str(obj.get("summary") or "")[:200], "tasks": tasks}
+    return {"need_human": True, "questions": ["调度官拆解结果无法解析，请确认是否补充需求描述后重试"],
+            "risk_flags": [], "summary": "拆解失败", "tasks": []}
+
+
+def hold_brief_for_task(tid):
+    """子任务触发人工闸门时，冻结同一需求下其余排队任务，整体停下来问先生。"""
+    t = TASKS.get(tid) or {}
+    bid = t.get("brief_id")
+    b = BRIEFS.get(bid)
+    if not b or b["status"] not in ("RUNNING", "QUEUED_BRIEF", "DECOMPOSING"):
+        return
+    log_brief("BRIEF_STATUS", bid, {
+        "status": "WAITING_HUMAN",
+        "gate_type": t.get("gate_type") or "执行/审核异常",
+        "reason": f"子任务《{t.get('title', tid)}》触发人工闸门：{(t.get('error') or '')[:240]}",
+    })
+
+
+def brief_children(bid):
+    return [t for t in TASKS.values() if t.get("brief_id") == bid]
+
+
+def resume_brief_by_task(tid, act):
+    """先生对闸门任务做放行/取消时，同步恢复或终止整个需求。"""
+    bid = (TASKS.get(tid) or {}).get("brief_id")
+    b = BRIEFS.get(bid)
+    if not b or b["status"] != "WAITING_HUMAN":
+        return
+    if act == "approve":
+        log_brief("BRIEF_STATUS", bid, {"status": "RUNNING", "reason": "先生已放行闸门任务，继续推进其余子任务"})
+    else:
+        log_brief("BRIEF_STATUS", bid, {"status": "CANCELLED", "reason": "先生取消了闸门任务，需求终止"})
+        with LOCK:
+            for x in brief_children(bid):
+                if x["status"] not in ("DONE", "CANCELLED"):
+                    log_event("STATE_CHANGED", x["id"], {"status": "CANCELLED", "error": "先生取消所属需求"})
+
+
+CHAT_CANCEL_RE = re.compile(
+    r"(取消需求|取消这个|取消该|终止需求|终止这个|不做了|别做了|放弃这个需求|不要继续|算了)", re.I)
+
+
+def chat_confirm(text):
+    """先生在群里回复即确认：等待人工的需求/闸门任务直接放行；明确取消则终止。
+    返回本次触发的动作摘要，无待确认对象时返回 None（普通插话不受影响）。"""
+    wait_briefs = [(b["id"], b["status"]) for b in BRIEFS.values()
+                   if b["status"] in ("NEEDS_HUMAN", "WAITING_HUMAN")]
+    blocked = [t["id"] for t in TASKS.values() if t["status"] == "BLOCKED"]
+    if not wait_briefs and not blocked:
+        return None
+    cancel = bool(CHAT_CANCEL_RE.search(text))
+    acted = []
+    for bid, st in wait_briefs:
+        if cancel:
+            log_brief("BRIEF_STATUS", bid, {"status": "CANCELLED", "reason": "先生在群里回复取消，需求终止"})
+            for x in brief_children(bid):
+                if x["status"] not in ("DONE", "CANCELLED"):
+                    log_event("STATE_CHANGED", x["id"], {"status": "CANCELLED", "error": "先生在群里取消所属需求"})
+            acted.append({"type": "brief_cancel", "id": bid})
+        else:
+            nxt = "DECOMPOSING" if st == "NEEDS_HUMAN" else "RUNNING"
+            log_brief("BRIEF_ANSWER", bid, {"answer": text[:2000], "next_status": nxt})
+            acted.append({"type": "brief_answer", "id": bid, "next": nxt})
+    for tid in [x for x in blocked if (TASKS.get(x) or {}).get("status") == "BLOCKED"]:
+        log_event("HUMAN_DECISION", tid, {
+            "status": "CANCELLED" if cancel else "DONE",
+            "note": "先生在群里回复取消" if cancel else "先生在群里回复确认，人工放行",
+        })
+        resume_brief_by_task(tid, "cancel" if cancel else "approve")
+        acted.append({"type": "task_cancel" if cancel else "task_approve", "id": tid})
+    return {"cancel": cancel, "acted": acted}
+
+
+def do_decompose(bid):
+    b = BRIEFS.get(bid)
+    if not b:
+        return
+    planner = b.get("planner")
+    t0 = time.perf_counter()
+    try:
+        if LIVE:
+            agent = AGENT_MAP[planner]
+            rc, out, err = run_agent(agent, plan_prompt(b["text"], b.get("answer", ""), bid), agent.get("cwd", BASE))
+            if rc != 0 or not out:
+                raise RuntimeError((err or f"exit={rc}")[-500:])
+            plan = parse_plan(out)
+        else:
+            # 演示模式：确定性拆成三项，覆盖已就绪 Agent 与全流程
+            ids = ready_ids() or [a["id"] for a in CFG["agents"]]
+            pick = lambda i: ids[i % len(ids)]
+            plan = {
+                "need_human": False, "questions": [], "risk_flags": [],
+                "summary": f"演示拆解为 3 项独立子任务，交给 {len(ids)} 位已就绪 Agent 执行并环形互审",
+                "tasks": [
+                    {"title": f"拆解《{b['text'][:18]}》· 方案要点",
+                     "description": f"围绕先生需求「{b['text'][:300]}」给出核心方案要点，不读写文件。", "assignee": pick(0)},
+                    {"title": f"拆解《{b['text'][:18]}》· 风险清单",
+                     "description": f"针对先生需求「{b['text'][:300]}」列出 3 条主要风险与规避建议，不读写文件。", "assignee": pick(1)},
+                    {"title": f"拆解《{b['text'][:18]}》· 验收标准",
+                     "description": f"为先生需求「{b['text'][:300]}」写出可逐条核对的验收清单，不读写文件。", "assignee": pick(2)},
+                ],
+            }
+    except Exception as e:
+        plan = {"need_human": True, "questions": [f"拆解环节出错：{str(e)[:240]}，请补充描述或检查模型配置"],
+                "risk_flags": [], "summary": "拆解失败", "tasks": []}
+
+    ai_log("INFO" if not plan["need_human"] else "WARN", "BRIEF_PLAN", bid, agent=planner,
+           role="planner", result="OK" if not plan["need_human"] else "NEEDS_HUMAN",
+           summary=plan["summary"], duration_ms=int((time.perf_counter() - t0) * 1000),
+           context={"task_count": len(plan["tasks"]), "questions": plan["questions"], "risk_flags": plan["risk_flags"]})
+    if plan["need_human"]:
+        log_brief("BRIEF_HUMAN_ASK", bid, {
+            "questions": plan["questions"] + ([f"涉及敏感操作需确认：{x}" for x in plan["risk_flags"]] if plan["summary"] != "拆解失败" else []),
+            "risk_flags": plan["risk_flags"],
+        })
+        return
+    log_brief("BRIEF_DECOMPOSED", bid, {
+        "planner": planner, "summary": plan["summary"], "tasks": plan["tasks"],
+        "questions": [], "risk_flags": [],
+    })
+    with LOCK:
+        id_map = {}
+        for idx, x in enumerate(plan["tasks"], 1):
+            tid = "T-" + datetime.now().strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4].upper()
+            deps = [id_map[n] for n in (x.get("depends_on") or []) if n in id_map]
+            log_event("TASK_CREATED", tid, {
+                "title": x["title"], "description": x["description"],
+                "assignee": x.get("assignee"), "brief_id": bid,
+                "deps": deps, "priority": x.get("priority", "normal"),
+            })
+            id_map[idx] = tid
+
+
+def brief_tick():
+    """需求编排主循环：分配拆解官、检查需求闭环。"""
+    for b in list(BRIEFS.values()):
+        st = b["status"]
+        if st in ("DECOMPOSING", "QUEUED_BRIEF") and not b.get("planner"):
+            ids = ready_ids()
+            if not ids:
+                continue
+            start = (len(EVENTS) + len(BRIEFS)) % len(ids)
+            aid = next((ids[(start + i) % len(ids)] for i in range(len(ids)) if BUSY.get(ids[(start + i) % len(ids)]) is None), None)
+            if aid:
+                log_brief("BRIEF_DECOMPOSING", b["id"], {"planner": aid})
+                spawn(do_decompose, b["id"])
+        elif st == "RUNNING":
+            kids = brief_children(b["id"])
+            if kids and all(x["status"] == "DONE" for x in kids):
+                log_brief("BRIEF_STATUS", b["id"], {"status": "DONE", "reason": f"全部 {len(kids)} 项子任务通过互审"})
+        elif st == "NEEDS_HUMAN" and b.get("questions") and SENSITIVE_RE.search(b.get("text", "")) and not b.get("risk_flags"):
+            # 模型只问澄清但漏报敏感意图时的兜底闸门
+            m = SENSITIVE_RE.search(b["text"])
+            log_brief("BRIEF_HUMAN_ASK", b["id"], {
+                "questions": b["questions"],
+                "risk_flags": [m.group(0)],
+                "gate_type": "敏感授权",
+            })
+
+
+def spawn(fn, *args):
+    th = threading.Thread(target=fn, args=args, daemon=True)
+    th.start()
+
+
+def _finalize_exit():
+    time.sleep(0.8)
+    try:
+        if SRV:
+            SRV.server_close()
+    except Exception:
+        pass
+    os._exit(0)          # 彻底释放端口、线程与句柄；账本已逐条落盘
+
+
+def shutdown(reason="看板浏览器窗口已关闭"):
+    """关闭模式：停调度、停桥接、还剪贴板、关 HTTP 端口、退出进程。"""
+    global SHUTTING_DOWN, PAUSED
+    with BROWSER_LOCK:
+        if SHUTTING_DOWN:
+            return False
+        SHUTTING_DOWN = True
+    PAUSED = True
+    try:
+        DD.stop()
+    except Exception:
+        pass
+    try:
+        ai_log("INFO", "SYSTEM_SHUTDOWN", summary="关闭模式：停止服务并释放资源", result="OK",
+               context={"reason": reason, "port": SRV.server_address[1] if SRV else 0})
+    except Exception:
+        pass
+    print("[workbench] shutdown: %s" % reason, flush=True)
+    if SRV:
+        spawn(SRV.shutdown)
+    spawn(_finalize_exit)
+    return True
+
+
+def browser_watch():
+    """浏览器租约守护：曾连过看板，且没有活跃标签的空窗持续整个宽限期才停服。
+
+    用「空窗持续时间」而不是「某一瞬间 tabs 为空」判定，避免刷新页面时
+    旧标签 pagehide 与新标签心跳之间的毫秒空窗被误判成关闭窗口。
+    """
+    empty_since = 0.0
+    while not SHUTTING_DOWN:
+        time.sleep(1.0)
+        if not AUTO_CLOSE:
+            empty_since = 0.0
+            continue
+        with BROWSER_LOCK:
+            seen, tabs = BROWSER_SEEN, dict(BROWSER_TABS)
+        if not seen:
+            empty_since = 0.0
+            continue
+        now = time.time()
+        alive = [t for t, ts in tabs.items() if now - ts <= GRACE_SEC]
+        with BROWSER_LOCK:
+            for t in list(BROWSER_TABS):
+                if now - BROWSER_TABS[t] > GRACE_SEC * 3:
+                    BROWSER_TABS.pop(t, None)
+        if alive:
+            empty_since = 0.0
+            continue
+        if not empty_since:
+            empty_since = now
+            continue
+        if now - empty_since >= GRACE_SEC:
+            shutdown("最后一个看板标签离开（空窗 %ds）" % GRACE_SEC)
+            return
+
+
+def stall_scan():
+    """停滞扫描（参考 edict / Conductor）：先有界自动重试，再升级人工闸门。"""
+    ts = time.time()
+    for t in list(TASKS.values()):
+        if t["status"] not in ("ASSIGNED", "REVIEWING"):
+            continue
+        try:
+            last = datetime.fromisoformat(t["updated_at"]).timestamp()
+        except Exception:
+            continue
+        if ts - last < STALL_SEC:
+            continue
+        retries = int(t.get("auto_retry") or 0)
+        if retries < MAX_AUTO_RETRY:
+            n = retries + 1
+            log_event("AUTO_RETRY", t["id"], {"auto_retry": n, "reason": f"停滞超过 {STALL_SEC}s，自动重试第 {n} 次"})
+            if t["status"] == "ASSIGNED":
+                change_state(t["id"], "QUEUED", executor=None, reviewer=None, auto_retry=n,
+                             error=f"停滞 {STALL_SEC}s，自动重试第 {n} 次")
+            else:
+                change_state(t["id"], "REVIEW_WAIT", reviewer=None, auto_retry=n,
+                             error=f"审核停滞 {STALL_SEC}s，自动重试第 {n} 次")
+            post_chat("scheduler", "gate", t["id"],
+                      f"任务停滞 {STALL_SEC}s，自动重试 {n}/{MAX_AUTO_RETRY}。", [], role="重试")
+        else:
+            change_state(t["id"], "BLOCKED", error=f"停滞超过 {STALL_SEC}s 且自动重试已用尽，触发人工闸门")
+            hold_brief_for_task(t["id"])
+
+
+def deps_ready(t):
+    """DAG 依赖：所有前置任务必须 DONE 才派发（参考 CrewAI task dependencies）。"""
+    for dep in (t.get("deps") or []):
+        d = TASKS.get(dep)
+        if not d or d["status"] != "DONE":
+            return False
+    return True
+
+
+def tick():
+    """调度主循环：需求拆解 → DAG 依赖 → 优先级 → 严格单飞 → 环形互审 → 停滞重试。"""
+    while True:
+        with LOCK:
+            if not PAUSED:
+                brief_tick()
+                stall_scan()
+                ordered = sorted(TASKS.values(), key=lambda x: (PRIORITY_RANK.get(x.get("priority"), 2), x["created_at"]))
+                for t in ordered:
+                    if t["status"] in ("QUEUED", "REWORK_QUEUED"):
+                        bid = t.get("brief_id")
+                        if bid and (BRIEFS.get(bid) or {}).get("status") in ("WAITING_HUMAN", "NEEDS_HUMAN", "CANCELLED"):
+                            continue
+                        if not deps_ready(t):
+                            continue
+                        ex = pick_executor(t)
+                        if ex:
+                            BUSY[ex] = t["id"]
+                            change_state(t["id"], "ASSIGNED", executor=ex, reviewer=ring_next(ex) or "", error="")
+                            spawn(do_execute, t["id"], ex)
+                for t in ordered:
+                    if t["status"] == "REVIEW_WAIT":
+                        ex = t["executor"]
+                        rv = ring_next(ex)
+                        if rv and BUSY[rv] is None:
+                            BUSY[rv] = t["id"]
+                            change_state(t["id"], "REVIEWING", executor=ex, reviewer=rv)
+                            spawn(do_review, t["id"], ex, rv)
+        time.sleep(POLL)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, obj, content_type="application/json; charset=utf-8"):
+        body = obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length", 0))
+        if n > MAX_BODY:
+            raise ValueError("请求体超过 24MB 上限")
+        return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            if HTML_PATH.exists():
+                self._send(200, HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+            else:
+                self._send(404, {"error": "index.html missing"})
+        elif path == "/setup":
+            if SETUP_HTML.exists():
+                self._send(200, SETUP_HTML.read_bytes(), "text/html; charset=utf-8")
+            else:
+                self._send(404, {"error": "setup.html missing"})
+        elif path == "/api/doubao/desktop":
+            self._send(200, DD.status())
+        elif path == "/api/browser/status":
+            with BROWSER_LOCK:
+                self._send(200, {"auto_close": AUTO_CLOSE, "seen": BROWSER_SEEN,
+                                 "tabs": len(BROWSER_TABS),
+                                 "heartbeat_sec": HEARTBEAT_SEC, "grace_sec": GRACE_SEC,
+                                 "shutting_down": SHUTTING_DOWN})
+        elif path == "/api/setup":
+            env = load_local_env()
+            agents_info = {}
+            for a in CFG["agents"]:
+                c = effective_api_config(a["id"])
+                k = c["key"]
+                agents_info[a["id"]] = {
+                    "name": a["name"], "badge": a["badge"], "color": a["color"],
+                    "model": c["model"], "base": c["base"],
+                    "has_key": bool(k), "key_tail": ("****" + k[-4:]) if len(k) >= 4 else ("****" if k else ""),
+                    "custom": c["custom"], "custom_keys": c["custom_keys"],
+                    "ready": agent_ready(a["id"]), "ready_note": agent_ready_note(a["id"]),
+                    "api_hint": a.get("api_hint", ""), "free_tier": bool(a.get("free_tier")),
+                }
+            self._send(200, {
+                "backend": CFG.get("backend", "cli"),
+                "configured": bool(env.get("WORKBENCH_API_KEY")),
+                "base": env.get("WORKBENCH_API_BASE", "https://api.deepseek.com/v1"),
+                "model": env.get("WORKBENCH_API_MODEL", "deepseek-chat"),
+                "key_tail": ("****" + env["WORKBENCH_API_KEY"][-4:]) if len(env.get("WORKBENCH_API_KEY", "")) >= 4 else "",
+                "agents": agents_info,
+            })
+        elif path == "/api/cli/status":
+            self._send(200, cli_readiness())
+        elif path == "/api/state":
+            with LOCK:
+                self._send(200, {
+                    "live": LIVE, "paused": PAUSED, "max_rounds": MAX_ROUNDS,
+                    "log_count": LOG_SEQ,
+                    "backend": CFG.get("backend", "cli"),
+                    "configured": bool(load_local_env().get("WORKBENCH_API_KEY")),
+                    "ring": RING, "busy": BUSY,
+                    "agents": [dict(id=a["id"], name=a["name"], badge=a["badge"], color=a["color"],
+                                    model=effective_api_config(a["id"])["model"],
+                                    custom=effective_api_config(a["id"])["custom"],
+                                    ready=agent_ready(a["id"]), ready_note=agent_ready_note(a["id"]),
+                                    free_tier=bool(a.get("free_tier")),
+                                    skills=len(agent_skills(a["id"])), mcp=len(agent_mcp(a["id"])))
+                               for a in CFG["agents"]],
+                    "tasks": list(TASKS.values()),
+                    "briefs": list(BRIEFS.values()),
+                    "events": EVENTS[-120:],
+                    "messages": MESSAGES[-200:],
+                    "artifacts": list_artifacts(),
+                    "attachments": list_attachments(),
+                    "shared": list_shared_files(),
+                    "desktop": DD.status(),
+                    "auto_close": AUTO_CLOSE, "heartbeat_sec": HEARTBEAT_SEC,
+                    "browser_tabs": len(BROWSER_TABS),
+                    "references": CFG.get("references", []),
+                })
+        elif path in ("/api/logs", "/logs/download"):
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                limit = max(1, min(int(q.get("limit", ["200"])[0]), 2000))
+            except Exception:
+                limit = 200
+            lv = q.get("level", [None])[0]
+            tid = q.get("task_id", [None])[0]
+            ev = q.get("event", [None])[0]
+            rows = []
+            if AI_LOG_PATH.exists():
+                for line in AI_LOG_PATH.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except Exception:
+                        continue
+                    if lv and r.get("level") != lv:
+                        continue
+                    if tid and r.get("task_id") != tid:
+                        continue
+                    if ev and r.get("event") != ev:
+                        continue
+                    rows.append(r)
+            rows = rows[-limit:]
+            if path == "/logs/download" or q.get("format", ["json"])[0] == "jsonl":
+                body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+                self._send(200, body.encode("utf-8"), "application/x-ndjson; charset=utf-8")
+            else:
+                self._send(200, {
+                    "schema_version": 1,
+                    "format": "JSONL (one self-contained JSON object per line, ISO-8601 +08:00 timestamp)",
+                    "fields": ["seq", "ts", "epoch_ms", "level", "event", "task_id", "agent",
+                               "agent_name", "role", "backend", "status", "result", "round",
+                               "duration_ms", "metrics", "context", "summary"],
+                    "redaction": "所有 API Key / Bearer / JWT / 密钥赋值均替换为 [REDACTED*]，不记录密钥与请求体",
+                    "count": len(rows), "logs": rows,
+                })
+        elif path == "/api/chat":
+            with LOCK:
+                self._send(200, {"messages": MESSAGES[-200:]})
+        elif path == "/api/artifacts":
+            self._send(200, {"count": len(rows := list_artifacts()), "artifacts": rows})
+        elif path == "/api/attachments":
+            rows = list_attachments()
+            self._send(200, {"count": len(rows), "attachments": rows})
+        elif path == "/api/shared":
+            q = parse_qs(urlparse(self.path).query)
+            aid = q.get("agent", [None])[0]
+            if aid not in AGENT_MAP:
+                aid = None
+            files = list_shared_files()
+            ctx = shared_context_block(full=True, agent_id=aid)
+            self._send(200, {"count": len(files), "files": files,
+                             "contributions": shared_contributions()[-50:],
+                             "context_agent": aid, "context_chars": len(ctx), "context": ctx})
+        elif path.startswith("/artifacts/"):
+            rel = unquote(path[len("/artifacts/"):])
+            p, e = _artifact_path(rel, must_exist=True)
+            if e:
+                self._send(404, {"error": e})
+                return
+            data = p.read_bytes()
+            ct = ARTIFACT_CT.get(p.suffix.lower(), "application/octet-stream")
+            self._send(200, data, ct)
+        elif path.startswith("/attachments/"):
+            rel = unquote(path[len("/attachments/"):])
+            p, e = _attach_path(rel, must_exist=True)
+            if e:
+                self._send(404, {"error": e})
+                return
+            self._send(200, p.read_bytes(), ATTACH_CT.get(p.suffix.lower(), "application/octet-stream"))
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        global PAUSED, AUTO_CLOSE, BROWSER_SEEN
+        path = urlparse(self.path).path
+        try:
+            body = self._body()
+        except Exception as e:
+            self._send(400, {"error": str(e)})
+            return
+        if path == "/api/browser/heartbeat":
+            tab = str(body.get("tab") or "default")[:64]
+            with BROWSER_LOCK:
+                BROWSER_SEEN = True
+                BROWSER_TABS[tab] = time.time()
+                n = len(BROWSER_TABS)
+            self._send(200, {"ok": True, "tabs": n, "auto_close": AUTO_CLOSE,
+                             "heartbeat_sec": HEARTBEAT_SEC})
+            return
+        if path == "/api/browser/leave":
+            tab = str(body.get("tab") or "default")[:64]
+            with BROWSER_LOCK:
+                BROWSER_TABS.pop(tab, None)
+                n = len(BROWSER_TABS)
+            self._send(200, {"ok": True, "tabs": n})
+            return
+        if path == "/api/browser/auto_close":
+            v = body.get("enabled")
+            AUTO_CLOSE = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
+            try:
+                CFG["auto_close_on_browser_exit"] = AUTO_CLOSE
+                with DISK_LOCK:
+                    CONFIG_PATH.write_text(json.dumps(CFG, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+            self._send(200, {"ok": True, "auto_close": AUTO_CLOSE})
+            return
+        if path == "/api/shutdown":
+            self._send(200, {"ok": shutdown("手动关闭"), "reason": "manual"})
+            return
+        if path.startswith("/api/doubao/desktop/"):
+            tail = path.rsplit("/", 1)[-1]
+            if tail == "toggle":
+                kw = {}
+                for k in ("enabled", "auto_capture", "auto_send"):
+                    if k in body:
+                        v = body[k]
+                        kw[k] = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
+                self._send(200, DD.set_options(**kw))
+                return
+            if tail == "cancel":
+                self._send(200, DD.cancel())
+                return
+            if tail not in ("send", "answer"):
+                self._send(404, {"error": "not found"})
+                return
+            text = str(body.get("text", "")).strip()
+            tid = str(body.get("task_id", ""))
+            if tail == "send":
+                if not text:
+                    text = desktop_prompt_from_chat()
+                mode = body.get("mode")
+                mode = mode if mode in ("copy", "send") else None
+                ok, res = DD.prepare(text, tid, mode=mode)
+                self._send(200 if ok else 400, res if ok else {"error": res})
+                return
+            msg, err = DD.ingest(text, tid)
+            if err:
+                self._send(400, {"error": err})
+            else:
+                self._send(200, {"ok": True, "msg": msg})
+            return
+        if path == "/api/setup":
+            scope = str(body.get("scope", "global"))
+            if scope == "clear_agent":
+                aid = str(body.get("agent_id", ""))
+                if aid not in AGENT_MAP:
+                    self._send(400, {"error": "未知的 Agent"})
+                    return
+                data = load_agents_local()
+                data.pop(aid, None)
+                save_agents_local(data)
+                self._send(200, {"ok": True, "agent_id": aid, "reset": True})
+                return
+            if scope == "agent":
+                aid = str(body.get("agent_id", ""))
+                if aid not in AGENT_MAP:
+                    self._send(400, {"error": "未知的 Agent"})
+                    return
+                now_ov = load_agents_local().get(aid) or {}
+                if not isinstance(now_ov, dict):
+                    now_ov = {}
+                key = str(body.get("key", "")).strip() or now_ov.get("key", "")
+                base = str(body.get("base", "")).strip().rstrip("/") or now_ov.get("base", "")
+                model = str(body.get("model", "")).strip() or now_ov.get("model", "")
+                env = load_local_env()
+                eff_key = key or env.get("WORKBENCH_API_KEY", "")
+                eff_base = base or env.get("WORKBENCH_API_BASE", "https://api.deepseek.com/v1")
+                eff_model = model or env.get("WORKBENCH_API_MODEL", "deepseek-chat")
+                if AGENT_MAP[aid].get("free_tier"):
+                    # 免费额度线路：只粘贴免费 Key 也能一键接入，其余自动沿用方舟默认值
+                    base = base or "https://ark.cn-beijing.volces.com/api/v3"
+                    model = model or "doubao-seed-2-2-turbo-261215"
+                if AGENT_MAP[aid].get("requires_own_api") and not key:
+                    msg = ("豆包走方舟免费额度：请粘贴免费申请的 ARK_API_KEY（Key 免费、不绑卡、额度内不收费），不能沿用共用 Key 冒充"
+                           if AGENT_MAP[aid].get("free_tier") else
+                           "该 Agent 需要专属线路与 Key：请填写接口地址与 API Key，不能沿用共用通道冒充")
+                    self._send(400, {"error": msg})
+                    return
+                if not eff_key or not eff_base.startswith("http"):
+                    self._send(400, {"error": "请先配置共用 Key，或在这里单独填写 Key 与接口地址"})
+                    return
+                ok, reply = api_ping(eff_key, eff_base, eff_model)
+                if not ok:
+                    self._send(400, {"error": reply})
+                    return
+                now_ov["key"] = key
+                now_ov["base"] = base
+                now_ov["model"] = model
+                data = load_agents_local()
+                data[aid] = now_ov
+                save_agents_local(data)
+                with LOCK:
+                    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                    cfg["backend"] = "api"
+                    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                    CFG["backend"] = "api"
+                self._send(200, {"ok": True, "agent_id": aid, "reply": reply, "model": eff_model, "base": eff_base})
+                return
+            key = str(body.get("key", "")).strip() or load_local_env().get("WORKBENCH_API_KEY", "")
+            base = str(body.get("base", "https://api.deepseek.com/v1")).strip().rstrip("/")
+            model = str(body.get("model", "deepseek-chat")).strip()
+            if not key or not base.startswith("http"):
+                self._send(400, {"error": "请填写有效的 API Key 和接口地址"})
+                return
+            ok, reply = api_ping(key, base, model)
+            if not ok:
+                self._send(400, {"error": reply})
+                return
+            LOCAL_ENV_PATH.write_text(
+                f"WORKBENCH_API_KEY={key}\nWORKBENCH_API_BASE={base}\nWORKBENCH_API_MODEL={model}\n",
+                encoding="utf-8",
+            )
+            try:
+                LOCAL_ENV_PATH.chmod(0o600)
+            except Exception:
+                pass
+            with LOCK:
+                cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                cfg["backend"] = "api"
+                CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                CFG["backend"] = "api"
+            self._send(200, {"ok": True, "reply": reply, "base": base, "model": model})
+            return
+        if path == "/api/backend":
+            b = body.get("backend")
+            if b not in ("cli", "api"):
+                self._send(400, {"error": "backend must be cli or api"})
+                return
+            with LOCK:
+                cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                cfg["backend"] = b
+                CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                CFG["backend"] = b
+            cr = cli_readiness() if b == "cli" else None
+            self._send(200, {"ok": True, "backend": b,
+                             "cli_ready": cr["ready"] if cr else None,
+                             "cli_steps": cr["steps"] if cr else []})
+            return
+        if path == "/api/cli/login":
+            ok, info = launch_cli_login()
+            self._send(200, {"ok": ok, "cmd": cli_login_command(), "detail": info})
+            return
+        if path == "/api/cli/confirm":
+            key = str(body.get("key", ""))
+            if key not in ("reg_allowed", "logged_in"):
+                self._send(400, {"error": "key must be reg_allowed or logged_in"})
+                return
+            with LOCK:
+                st = load_cli_state()
+                st[key] = bool(body.get("value", True))
+                st[key + "_at"] = now()
+                CLI_STATE_PATH.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+            ai_log("INFO", "CLI_READY_CONFIRM", "", result="OK",
+                   summary="先生确认 %s=%s" % (key, st[key]), context={key: st[key]})
+            self._send(200, {"ok": True, **cli_readiness()})
+            return
+        with LOCK:
+            if path == "/api/shared":
+                name = str(body.get("path", "")).strip().replace("\\", "/")
+                content = str(body.get("content", ""))
+                if not name or not content.strip():
+                    self._send(400, {"error": "请填写文件名与内容"})
+                    return
+                rel = name if name.startswith("shared/") else "shared/" + name
+                ok, res = tool_write_artifact({"path": rel, "content": content})
+                if not ok:
+                    self._send(400, {"error": res})
+                    return
+                p, _ = _artifact_path(rel)
+                label, size = _artifact_label(p), p.stat().st_size
+                log_shared("human", label, size)
+                post_chat("human", "shared", "GLOBAL",
+                          "共享资料 %s（%d 字节）· 全体 Agent 可读" % (label, size), [], role="共享")
+                self._send(200, {"ok": True, "path": label, "size": size})
+                return
+            if path == "/api/briefs":
+                text = str(body.get("text", "")).strip()
+                if not text:
+                    self._send(400, {"error": "请填写需求内容"})
+                    return
+                links, e = normalize_links(body.get("links") or [])
+                if e:
+                    self._send(400, {"error": e})
+                    return
+                bid = "B-" + datetime.now().strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4].upper()
+                atts, e = save_brief_attachments(bid, body.get("attachments") or [])
+                if e:
+                    self._send(400, {"error": e})
+                    return
+                data = {"text": text[:4000]}
+                if atts:
+                    data["attachments"] = atts
+                if links:
+                    data["links"] = links
+                log_brief("BRIEF_CREATED", bid, data)
+                m = SENSITIVE_RE.search(text)
+                if m:
+                    log_brief("BRIEF_HUMAN_ASK", bid, {
+                        "questions": ["需求涉及对外发送 / 删除个人文件 / 付费 / 私密凭证等敏感动作，请先确认授权范围"],
+                        "risk_flags": ["命中敏感词：「" + m.group(0) + "」"],
+                        "gate_type": "敏感授权",
+                    })
+                if atts or links:
+                    post_chat("human", "attachment", bid,
+                              "随需求附上：附件 %d 份%s、参考链接 %d 条%s" % (
+                                  len(atts), ("（" + "、".join(a["name"] for a in atts[:3]) + "）") if atts else "",
+                                  len(links), ("（" + links[0][:60] + "）") if links else ""),
+                              [], role="附件")
+                ai_log("INFO", "BRIEF_ATTACH", bid, agent="human", role="human", result="OK",
+                       summary="需求附带 %d 份附件、%d 条链接" % (len(atts), len(links)),
+                       context={"attachments": [a["path"] for a in atts], "links": links})
+                PAUSED = False
+                self._send(200, {"ok": True, "brief_id": bid, "status": BRIEFS[bid]["status"],
+                                 "attachments": atts, "links": links})
+                return
+            m = re.match(r"^/api/briefs/([^/]+)/(answer|cancel)$", path)
+            if m:
+                bid, act = m.groups()
+                b = BRIEFS.get(bid)
+                if not b:
+                    self._send(404, {"error": "brief not found"})
+                    return
+                if act == "answer":
+                    ans = str(body.get("answer", "")).strip()
+                    if not ans:
+                        self._send(400, {"error": "请填写答复内容"})
+                        return
+                    nxt = "DECOMPOSING" if b["status"] == "NEEDS_HUMAN" else "RUNNING"
+                    log_brief("BRIEF_ANSWER", bid, {"answer": ans[:2000], "next_status": nxt})
+                    PAUSED = False
+                    self._send(200, {"ok": True, "brief_id": bid, "status": nxt})
+                else:
+                    log_brief("BRIEF_STATUS", bid, {"status": "CANCELLED", "reason": "先生主动取消需求"})
+                    for x in brief_children(bid):
+                        if x["status"] not in ("DONE", "CANCELLED"):
+                            log_event("STATE_CHANGED", x["id"], {"status": "CANCELLED", "error": "先生取消所属需求"})
+                    self._send(200, {"ok": True, "brief_id": bid, "status": "CANCELLED"})
+                return
+            if path == "/api/tasks":
+                title = str(body.get("title", "")).strip()
+                if not title:
+                    self._send(400, {"error": "title required"})
+                    return
+                tid = "T-" + datetime.now().strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4].upper()
+                log_event("TASK_CREATED", tid, {
+                    "title": title, "description": str(body.get("description", "")).strip(),
+                    "assignee": body.get("assignee") or None,
+                })
+                self._send(200, {"ok": True, "task_id": tid})
+            elif path == "/api/demo":
+                samples = body.get("tasks") or [
+                    {"title": "起草工作台验收清单", "description": "列出三 Agent 互审流程的 5 条验收标准与交付物，供其他 Agent 审核"},
+                    {"title": "检查任务队列并发规则", "description": "核查是否存在同一 Agent 同时处理两项任务的风险，给出结论与改进建议"},
+                    {"title": "评审任务看板信息层级", "description": "从可读性角度评审看板卡片应包含哪些字段，给出精简建议"},
+                ]
+                ids = []
+                for s in samples:
+                    tid = "T-" + datetime.now().strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4].upper()
+                    log_event("TASK_CREATED", tid, {"title": s["title"], "description": s.get("description", ""), "assignee": None})
+                    ids.append(tid)
+                self._send(200, {"ok": True, "task_ids": ids})
+            elif path == "/api/chat":
+                text = str(body.get("text", "")).strip()
+                if not text:
+                    self._send(400, {"error": "text required"})
+                    return
+                mentions = []
+                low = text.lower()
+                for a in CFG["agents"]:
+                    if ("@" + a["id"]) in low or ("@" + a["name"].lower()) in low:
+                        mentions.append(a["id"])
+                tid = body.get("task_id")
+                if not tid:
+                    waiting = [b["id"] for b in BRIEFS.values()
+                               if b["status"] in ("NEEDS_HUMAN", "WAITING_HUMAN")]
+                    if waiting:
+                        tid = waiting[-1]   # 有闸门时，回复归属到该需求话题，便于同话题查看
+                    else:
+                        active = [t for t in TASKS.values() if t["status"] not in ("DONE", "CANCELLED")]
+                        tid = active[-1]["id"] if active else (list(TASKS)[-1] if TASKS else "GLOBAL")
+                log_event("HUMAN_NOTE", tid, {"text": text[:2000], "mentions": mentions})
+                desktop = None
+                if "doubao" in mentions and DD.status().get("enabled"):
+                    ok, res = DD.prepare(desktop_prompt_from_chat(), tid)
+                    desktop = {"bridged": ok}
+                    if ok:
+                        desktop.update(res)
+                    else:
+                        desktop["error"] = res
+                confirmation = chat_confirm(text)
+                if confirmation:
+                    PAUSED = False
+                self._send(200, {"ok": True, "task_id": tid, "mentions": mentions,
+                                 "confirmation": confirmation, "desktop": desktop})
+            elif path == "/api/control":
+                action = body.get("action")
+                if action == "resume":
+                    PAUSED = False
+                elif action == "pause":
+                    PAUSED = True
+                self._send(200, {"ok": True, "paused": PAUSED})
+            elif re.match(r"^/api/tasks/([^/]+)/(approve|cancel)$", path):
+                tid, act = re.match(r"^/api/tasks/([^/]+)/(approve|cancel)$", path).groups()
+                if tid not in TASKS:
+                    self._send(404, {"error": "task not found"})
+                    return
+                status = "DONE" if act == "approve" else "CANCELLED"
+                log_event("HUMAN_DECISION", tid, {"status": status, "note": body.get("note", "人工放行" if act == "approve" else "人工取消")})
+                resume_brief_by_task(tid, act)
+                self._send(200, {"ok": True, "status": status})
+            else:
+                self._send(404, {"error": "not found"})
+
+
+def main():
+    global LIVE, PAUSED, LOG_SEQ, SRV
+    if AI_LOG_PATH.exists():
+        with AI_LOG_PATH.open("r", encoding="utf-8") as f:
+            LOG_SEQ = sum(1 for line in f if line.strip())
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", action="store_true", help="真实调用三个本机 CLI（默认 dry-run 演示）")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--start", action="store_true", help="启动后立即开始派单")
+    ap.add_argument("--cli", action="store_true", help="切回三个本机 CLI 适配器")
+    args = ap.parse_args()
+    if args.cli:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        cfg["backend"] = "cli"
+        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        CFG["backend"] = "cli"
+    LIVE = args.live
+    PAUSED = not args.start
+    replay()
+    DD._on_reply = desktop_reply
+    DD._log = lambda level, event, summary="", **kw: ai_log(level, event, summary=summary, **kw)
+    DD.start()
+    spawn(tick)
+    spawn(browser_watch)
+    print(f"[workbench] {'LIVE' if LIVE else 'DRY-RUN'} | http://127.0.0.1:{args.port} | paused={PAUSED}", flush=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    srv.daemon_threads = True
+    SRV = srv
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

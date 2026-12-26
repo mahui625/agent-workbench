@@ -1,0 +1,134 @@
+{
+  "name": "四 Agent 环形互审工作台",
+  "references": [
+    "https://github.com/cft0808/edict (封驳状态机 + 停滞重试/升级 + 实时看板)",
+    "https://github.com/getpaseo/paseo (多 provider 统一接口 + 隔离工作区)",
+    "https://github.com/Tencent/LoopForge (人工审批闸门)",
+    "https://github.com/crewAIInc/crewAI (任务依赖 + 结构化产出 + guardrail + 共享记忆)",
+    "https://github.com/geekan/MetaGPT (共享消息池 / 发布订阅式团队上下文)",
+    "https://github.com/conductor-oss/conductor (持久化执行 + 重试退避 + 零成本等待人工)",
+    "https://github.com/langchain-ai/langgraph (Human-in-the-loop 中断与恢复)"
+  ],
+  "backend": "api",
+  "max_rounds": 3,
+  "timeout_sec": 600,
+  "poll_interval_sec": 1.0,
+  "stall_threshold_sec": 180,
+  "max_auto_retry": 1,
+  "tools_enabled": true,
+  "max_tool_steps": 4,
+  "web_timeout_sec": 15,
+  "web_max_chars": 8000,
+  "tool_min_gap_sec": 1.2,
+  "tool_cache_ttl_sec": 600,
+  "single_flight_per_agent": true,
+  "shared_context_enabled": true,
+  "shared_max_files": 40,
+  "shared_chat_lines": 12,
+  "shared_context_max_chars": 9000,
+  "shared_preview_chars": 160,
+  "shared_auto_inject_files": 3,
+  "shared_auto_inject_chars": 1600,
+  "shared_keep_lines": 5,
+  "auto_close_on_browser_exit": true,
+  "browser_heartbeat_sec": 3,
+  "browser_grace_sec": 8,
+  "agent_auto_decide": true,
+  "mcp_timeout_sec": 25,
+  "mcp_tool_cache_ttl_sec": 300,
+  "skill_read_max_chars": 8000,
+  "agent_capabilities": {
+    "dsh": {
+      "skill_dirs": [],
+      "mcp_config": ""
+    },
+    "codebuddy": {
+      "skill_dirs": [
+        "~/.workbuddy/skills"
+      ],
+      "mcp_config": "~/.workbuddy/mcp.json"
+    },
+    "codex": {
+      "skill_dirs": [
+        "~/.codex/skills"
+      ],
+      "mcp_config": "~/.codex/config.toml"
+    },
+    "doubao": {
+      "skill_dirs": [],
+      "mcp_config": ""
+    }
+  },
+  "review_ring": {
+    "dsh": "codebuddy",
+    "codebuddy": "codex",
+    "codex": "doubao",
+    "doubao": "dsh"
+  },
+  "agents": [
+    {
+      "id": "dsh",
+      "name": "DeepSeek Harness",
+      "badge": "DSH",
+      "color": "#38bdf8",
+      "api_system": "你是「DeepSeek Harness」执行代理，风格严谨、注重事实与可验证结论。收到任务就给出直接可用的产出，简洁分点；不要寒暄。需要联网资料或交付文件时按工具说明调用工具；若任务要求审核，严格按要求的 JSON 输出。",
+      "cmd_prefix": [
+        "<PATH_TO_DSH_CMD>",
+        "--profile",
+        "headless",
+        "--approval-policy",
+        "never"
+      ],
+      "prompt_via": "stdin_arg",
+      "stdin_flag": "-",
+      "cwd": "<WORKSPACE_DIR>"
+    },
+    {
+      "id": "codebuddy",
+      "name": "WorkBuddy",
+      "badge": "WB",
+      "color": "#fb923c",
+      "api_system": "你是「WorkBuddy」执行代理，风格务实、面向落地，擅长把要求拆成清晰步骤与可执行结果。收到任务就给出直接可用的产出，简洁分点；不要寒暄。需要联网资料或交付文件时按工具说明调用工具；若任务要求审核，严格按要求的 JSON 输出。",
+      "cmd_prefix": [
+        "<PATH_TO_NODE_EXE>",
+        "<PATH_TO_CODEBUDDY_CLI>",
+        "-p",
+        "--output-format",
+        "text",
+        "--permission-mode",
+        "dontAsk"
+      ],
+      "prompt_via": "arg",
+      "cwd": "<WORKSPACE_DIR>"
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "badge": "CX",
+      "color": "#a78bfa",
+      "api_system": "你是「Codex」执行代理，风格挑剔、重视边界条件与漏洞，像资深代码审查员一样先找问题。收到任务就给出直接可用的产出，简洁分点；不要寒暄。需要联网资料或交付文件时按工具说明调用工具；若任务要求审核，严格按要求的 JSON 输出。",
+      "cmd_prefix": [
+        "<PATH_TO_CODEX_EXE>",
+        "exec",
+        "--json",
+        "--skip-git-repo-check"
+      ],
+      "prompt_via": "arg",
+      "out_flag": "-o",
+      "cwd": "<WORKSPACE_DIR>"
+    },
+    {
+      "id": "doubao",
+      "name": "豆包",
+      "badge": "DB",
+      "color": "#f472b6",
+      "api_system": "你是「豆包」执行代理，中文表达自然、擅长归纳与创意组织，视野偏内容与用户视角。收到任务就给出直接可用的产出，简洁分点；不要寒暄。需要联网资料或交付文件时按工具说明调用工具；若任务要求审核，严格按要求的 JSON 输出。",
+      "requires_own_api": true,
+      "free_tier": true,
+      "api_hint": "火山方舟免费额度线路 https://ark.cn-beijing.volces.com/api/v3；每款豆包语言模型首开赠 50 万 tokens 免费额度、协作计划每日重置免费额度，API Key 免费申请不绑卡。在 /setup 点「免费接入豆包」粘贴免费 Key 即可，额度内不收费。",
+      "cmd_prefix": [],
+      "prompt_via": "arg",
+      "cwd": "<WORKSPACE_DIR>"
+    }
+  ]
+}

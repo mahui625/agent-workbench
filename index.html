@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent 工作台</title>
+<style>
+:root{
+  --bg:#0b0f17; --panel:#131a26; --panel2:#182132; --line:#263347;
+  --tx:#e6edf7; --muted:#8b9bb4; --green:#34d399; --red:#f87171; --amber:#fbbf24; --blue:#38bdf8;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1480px;margin:0 auto;padding:20px}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px;min-height:34px}
+h1{font-size:18px;margin:0;letter-spacing:.2px;font-weight:650}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border:1px solid var(--line);border-radius:999px;font-size:12px;color:var(--muted);background:var(--panel)}
+.badge.live{color:var(--green);border-color:#1d5a45}
+.badge.dry{color:var(--amber);border-color:#6b511e}
+.spacer{flex:1}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--tx);padding:7px 13px;border-radius:8px;transition:.15s}
+button:hover{border-color:#4a6285;background:#1e2a3d}
+button.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+button.primary:hover{background:#1d4ed8}
+button.green{background:#065f46;border-color:#059669;color:#d1fae5}
+button.danger{background:#4c1d24;border-color:#991b1b;color:#fee2e2}
+button:disabled{opacity:.45;cursor:not-allowed}
+.ring{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 16px;margin-bottom:14px;min-height:52px}
+.node{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);font-weight:600;font-size:13px}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.arrow{color:var(--muted)}
+.agents{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px}
+.acard{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px;position:relative;overflow:hidden;min-height:76px}
+.acard:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--c)}
+.atop{display:flex;align-items:center;gap:9px}
+.ab{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;font-weight:700;font-size:12px;color:#0b0f17;background:var(--c)}
+.aname{font-weight:700;font-size:15px}
+.ast{margin-left:auto;font-size:12px;padding:3px 8px;border-radius:999px;background:#1f2a3b;color:var(--muted)}
+.ast.busy{background:#4a3512;color:var(--amber)}
+.ast.review{background:#3b2454;color:#d8b4fe}
+.ast.wait{background:#3a2a20;color:var(--amber)}
+.adesc{font-size:12px;color:var(--muted);margin-top:8px}
+.grid{display:grid;grid-template-columns:300px minmax(0,1fr);gap:14px;align-items:stretch}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;min-width:0}
+.panel h2{font-size:13px;margin:0 0 12px;display:flex;align-items:center;gap:8px;min-height:24px}
+label{display:block;font-size:12px;color:var(--muted);margin:10px 0 5px}
+input,textarea,select{width:100%;background:#0e1420;border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:8px 10px;font:inherit}
+textarea{resize:vertical;min-height:76px}
+input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
+.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:auto;padding-top:14px}
+.stat{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+.stat b{display:block;font-size:19px}
+.stat span{font-size:11px;color:var(--muted)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:start}
+.col{background:#0e1420;border:1px solid var(--line);border-radius:10px;padding:9px;max-height:330px;overflow:auto}
+.col h3{font-size:12px;margin:0 0 8px;color:var(--muted);display:flex;justify-content:space-between}
+.tcard{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 9px;margin-bottom:6px}
+.tcard.blocked{border-color:#7f1d1d;background:#24171c}
+.tcard.done{border-color:#14532d}
+.ttitle{font-weight:600;font-size:12px;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tmeta{font-size:11px;color:var(--muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.pill{font-size:10px;padding:1px 6px;border-radius:5px;background:#223049;color:#cbd5e1}
+.tcard details{margin-top:6px}
+.tcard summary{cursor:pointer;color:var(--blue);font-size:11px}
+.pre{white-space:pre-wrap;word-break:break-word;background:#0b101a;border:1px solid var(--line);border-radius:6px;padding:8px;margin-top:6px;font-size:11px;color:#cbd5e1;max-height:150px;overflow:auto}
+.verdict{font-size:11px;margin-top:5px;padding:5px 7px;border-radius:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.verdict.PASS{background:#0f2e23;color:#a7f3d0}
+.verdict.REJECT{background:#3a1c1c;color:#fecaca}
+.verdict.UNKNOWN{background:#3a2c12;color:#fde68a}
+.acts{display:flex;gap:6px;margin-top:7px}
+.acts button{padding:3px 8px;font-size:11px}
+.arts{margin-top:12px}
+.arts h3{font-size:12px;color:var(--muted);margin:0 0 7px;font-weight:600}
+.artrow{display:flex;align-items:center;gap:9px;font-size:11px;padding:5px 9px;border:1px solid var(--line);border-radius:6px;margin-bottom:5px;background:var(--panel2)}
+.artrow a{color:var(--blue);text-decoration:none;font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.artrow .am{color:var(--muted);white-space:nowrap}
+.artrow .aby{color:#c4b5fd;white-space:nowrap}
+.shadd{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:#0e1420;padding:0 10px}
+.shadd>summary{cursor:pointer;font-size:12px;color:var(--blue);padding:7px 0;list-style:none}
+.shadd>summary::-webkit-details-marker{display:none}
+.shadd form{padding:0 0 10px}
+.shadd input,.shadd textarea{margin-bottom:7px}
+.shadd textarea{min-height:90px}
+.shctx{margin-top:8px;font-size:11px;color:var(--muted);white-space:pre-wrap;word-break:break-word;background:#0b101a;border:1px solid var(--line);border-radius:6px;padding:9px;max-height:260px;overflow:auto}
+.minibtn{padding:3px 9px;font-size:11px;margin-left:auto}
+.feed{margin-top:10px}
+.feed>details>summary{cursor:pointer;font-size:12px;color:var(--muted);padding:4px 0}
+.feedlist{max-height:170px;overflow:auto;font-size:11px;color:var(--muted);margin-top:6px}
+.arch{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:#0e1420;padding:0 10px}
+.arch>summary{cursor:pointer;font-size:12px;color:var(--muted);padding:7px 0;list-style:none}
+.arch>summary::-webkit-details-marker{display:none}
+.arow{display:flex;gap:8px;align-items:center;font-size:11px;padding:5px 0;border-top:1px solid #1b2536;color:var(--muted)}
+.arow b{color:var(--tx);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:56%}
+.arow .pill{flex:none}
+.empty{font-size:12px;color:var(--muted);padding:14px 4px}
+.feedlist div{padding:4px 0;border-bottom:1px solid #1d2738;display:flex;gap:8px}
+.feedlist code{color:var(--blue)}
+.ts{color:#64748b;white-space:nowrap}
+.refs{font-size:11px;color:var(--muted);margin-top:14px}
+.refs a{color:var(--blue);text-decoration:none}
+.chatpanel{margin-top:14px}
+.chatbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.chatbar select{width:auto;min-width:150px}
+.hsw{display:flex;gap:4px;align-items:center;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.hsw input{accent-color:var(--blue)}
+.dbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:0 0 10px;padding:8px 10px;background:#0e1420;border:1px solid var(--line);border-radius:8px}
+.dbar label{display:flex;gap:4px;align-items:center;cursor:pointer;white-space:nowrap}
+.dbar .dbadge{font-weight:600;color:#f472b6}
+.dbar .dbstate{color:var(--green)}
+.dbar .dbstate.off{color:var(--amber)}
+.dbar input[type=text]{flex:1;min-width:130px;background:var(--panel2);border:1px solid var(--line);color:var(--tx);border-radius:6px;padding:5px 8px;font-size:12px}
+.dbar button{padding:4px 9px;font-size:12px;border-radius:6px}
+.dbar .dmsg{flex-basis:100%;font-size:11px;color:var(--blue)}
+.chatlist{height:min(62vh,720px);min-height:480px;overflow:auto;background:#0e1420;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.chathint{display:none;font-size:12px;padding:8px 11px;border-radius:8px;margin-bottom:10px;border:1px solid #f59e0b;color:#fcd34d;background:#2a1e0b}
+.chathint.waiting{display:block}
+.msg{display:flex;gap:9px;padding:8px 0;border-bottom:1px solid #1b2536}
+.msg:last-child{border-bottom:none}
+.mav{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;font-size:10px;font-weight:700;flex:none;background:#243248;color:#cbd5e1}
+.msg.system .mav,.msg.scheduler .mav{background:#1e293b;color:#94a3b8}
+.msg.human .mav{background:#2563eb;color:#fff}
+.msg .mbody{flex:1;min-width:0}
+.msg .mhead{font-size:11px;color:var(--muted);display:flex;gap:8px;align-items:center;margin-bottom:2px}
+.msg .mhead b{color:var(--tx)}
+.mrole{font-size:10px;padding:1px 6px;border-radius:4px;background:#223049;color:#cbd5e1;flex:none}
+.msg .mtext{font-size:12px;white-space:pre-wrap;word-break:break-word;color:#d6e1f0}
+.msg.kind-review .mtext{color:#fde68a}
+.msg.kind-reject .mtext{color:#fecaca}
+.msg.kind-pass .mtext{color:#a7f3d0}
+.msg.kind-gate .mtext{color:#fca5a5}
+.msg.kind-note .mtext{color:#bfdbfe}
+.msg.kind-tool .mtext{color:#7dd3fc}
+.msg.kind-brief .mtext{color:#93c5fd}
+.msg.kind-plan .mtext{color:#a7f3d0}
+.msg.kind-shared .mtext{color:#c4b5fd}
+.gate{background:#24171c;border:1px solid #7f1d1d;border-radius:9px;padding:10px 12px;margin-bottom:8px;font-size:12px}
+.gate h4{margin:0 0 6px;font-size:12px;color:#fca5a5}
+.gate .q{color:#fecaca;white-space:pre-wrap;margin-bottom:8px}
+.gate .acts{display:flex;gap:6px}
+.chatcomposer{display:flex;gap:8px;margin-top:10px;align-items:center}
+.chatcomposer input{flex:1}
+.atbtns{display:flex;gap:5px}
+.atbtns button{padding:5px 9px;font-size:11px}
+@media(max-width:1000px){.grid{grid-template-columns:1fr}.agents{grid-template-columns:1fr}}
+.modal{position:fixed;inset:0;background:rgba(5,8,14,.78);display:none;align-items:center;justify-content:center;z-index:99;padding:20px}
+.modal.open{display:flex}
+.mbox{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(1050px,100%);max-height:86vh;display:flex;flex-direction:column;overflow:hidden}
+.mhead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:14px 18px;border-bottom:1px solid var(--line)}
+.mhead h2{font-size:16px;margin:0}
+.mhead select{width:auto;padding:5px 9px;font-size:12px}
+.mbody{overflow:auto;padding:12px 18px;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
+.lrow{border-bottom:1px solid var(--line);padding:7px 0;display:flex;gap:9px;align-items:flex-start}
+.lrow .ts{color:var(--muted);white-space:nowrap}
+.lrow .lv{font-weight:700;padding:1px 6px;border-radius:4px;font-size:10px;white-space:nowrap}
+.lv.INFO{background:#0d3327;color:#a7f3d0}.lv.WARN{background:#3b2d10;color:#fde68a}.lv.ERROR{background:#3b1d22;color:#fecaca}
+.lrow .ev{color:var(--blue);white-space:nowrap}
+.lrow .sm{color:#cbd5e1;word-break:break-word;flex:1}
+.lrow .du{color:var(--muted);white-space:nowrap}
+.battach{margin-top:10px;border-top:1px dashed var(--line);padding-top:9px}
+.battach label{display:block;font-size:11px;color:var(--muted);margin:7px 0 5px}
+.battach input[type=file]{font-size:11px;padding:6px}
+.linkadd{display:flex;gap:6px;align-items:center}
+.linkadd input{flex:1}
+button.sm{padding:6px 10px;font-size:12px;white-space:nowrap}
+.chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:11px;padding:3px 8px;border:1px solid var(--line);border-radius:999px;background:var(--panel2);color:#cbd5e1;max-width:100%}
+.chip b{cursor:pointer;color:var(--muted);font-weight:700}
+.chip b:hover{color:var(--red)}
+.bmsg{margin-top:8px;font-size:11px;display:none;padding:7px 9px;border-radius:7px}
+.bmsg.ok{display:block;background:#0d3327;border:1px solid #1d5a45;color:#a7f3d0}
+.bmsg.err{display:block;background:#3b1d22;border:1px solid #7f2933;color:#fecaca}
+.thumb{width:22px;height:22px;object-fit:cover;border-radius:4px;flex:0 0 auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>Agent 工作台</h1>
+  <span id="mode" class="badge dry">DRY-RUN</span>
+  <span class="spacer"></span>
+  <label class="hsw" title="关闭看板窗口后自动停止服务并释放端口、线程与剪贴板"><input type="checkbox" id="autoClose"> 关页即停服</label>
+  <button id="btnLogs">AI 日志</button>
+  <a href="/setup" class="badge" style="text-decoration:none">配置</a>
+  <button id="btnDemo">示例任务</button>
+  <button id="btnCtrl" class="primary">开始派单</button>
+</header>
+
+<div class="ring">
+  <span class="node" style="--c:#38bdf8"><i class="dot" style="background:#38bdf8"></i>DeepSeek Harness</span>
+  <span class="arrow">→</span>
+  <span class="node" style="--c:#fb923c"><i class="dot" style="background:#fb923c"></i>WorkBuddy</span>
+  <span class="arrow">→</span>
+  <span class="node" style="--c:#a78bfa"><i class="dot" style="background:#a78bfa"></i>Codex</span>
+  <span class="arrow">→</span>
+  <span class="node" style="--c:#38bdf8"><i class="dot" style="background:#38bdf8"></i>DeepSeek Harness</span>
+</div>
+
+<div class="agents" id="agents"></div>
+
+<div class="grid">
+  <div class="panel">
+    <h2>提需求</h2>
+    <form id="briefForm">
+      <textarea id="briefText" required placeholder="需求内容"></textarea>
+      <div class="battach">
+        <label for="briefFiles">附件 · 图片 / 文本 / PDF（最多 5 个，单个 ≤8MB）</label>
+        <input type="file" id="briefFiles" multiple accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.svg,.md,.txt,.html,.json,.csv,.yaml,.yml,.xml,.pdf">
+        <div class="chips" id="fileChips"></div>
+        <label for="briefLink">参考链接（回车或点＋添加）</label>
+        <div class="linkadd"><input id="briefLink" placeholder="https://..."><button type="button" class="sm" id="btnAddLink">＋</button></div>
+        <div class="chips" id="linkChips"></div>
+      </div>
+      <div style="margin-top:10px"><button class="green" type="submit" id="briefSubmit" style="width:100%">提交需求</button></div>
+      <div class="bmsg" id="briefMsg"></div>
+    </form>
+    <div id="gateBox" style="margin-top:14px"></div>
+    <details style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
+      <summary style="cursor:pointer;color:var(--blue);font-size:12px">手动派单</summary>
+    <form id="form" style="margin-top:8px">
+      <label for="title">任务标题</label>
+      <input id="title" required>
+      <label for="desc">任务要求</label>
+      <textarea id="desc"></textarea>
+      <label for="assignee">执行 Agent</label>
+      <select id="assignee"><option value="">自动派单</option></select>
+      <div style="margin-top:14px"><button class="primary" type="submit" style="width:100%">加入队列</button></div>
+    </form>
+    </details>
+    <div class="stats" id="stats"></div>
+  </div>
+
+  <div class="panel">
+    <h2>任务看板 <span class="badge" id="updated">--</span></h2>
+    <div class="cols" id="cols"></div>
+    <div id="archiveBox"></div>
+    <div class="arts" id="sharedBox">
+      <div id="sharedList"></div>
+      <details class="shadd" id="sharedAdd"><summary>+ 添加资料</summary>
+        <form id="sharedForm">
+          <input id="sharedName" placeholder="文件名.md" required>
+          <textarea id="sharedContent" placeholder="资料内容" required></textarea>
+          <button class="primary" type="submit" style="width:100%">写入共享区</button>
+        </form>
+      </details>
+      <details class="shadd" id="ctxAdd"><summary>共享上下文</summary>
+        <div class="shctx" id="ctxBox">加载中…</div>
+      </details>
+    </div>
+    <div class="arts" id="attachBox"></div>
+    <div class="arts" id="arts"></div>
+    <div class="feed">
+      <details><summary>事件账本 <span id="feedCount">0</span></summary>
+        <div class="feedlist" id="feed"></div>
+      </details>
+    </div>
+  </div>
+</div>
+
+<div class="panel chatpanel">
+  <h2>Agent 群聊 <span class="badge" id="chatCount">0 条</span></h2>
+  <div class="chatbar">
+    <select id="chatFilter"><option value="">全部话题</option></select>
+  </div>
+  <div class="chathint" id="chatHint"></div>
+  <div class="dbar" id="desktopBar">
+    <span class="dbadge">豆包桌面版</span>
+    <span class="dbstate" id="dbWindow">检测中</span>
+    <label><input type="checkbox" id="dbCapture"> 自动收回答</label>
+    <label><input type="checkbox" id="dbAutoSend"> 自动发到豆包</label>
+    <button type="button" id="dbCopy">复制给豆包</button>
+    <button type="button" id="dbSend">发到豆包</button>
+    <input type="text" id="dbAnswer" placeholder="粘贴豆包回答（手动回灌）">
+    <button type="button" id="dbIngest">回灌群聊</button>
+    <span class="dmsg" id="dbMsg"></span>
+  </div>
+  <div class="chatlist" id="chatlist"></div>
+  <form class="chatcomposer" id="chatForm">
+    <input id="chatText" placeholder="消息" autocomplete="off">
+    <div class="atbtns"><button type="button" class="atbtn" data-at="@dsh ">@DSH</button><button type="button" class="atbtn" data-at="@codebuddy ">@WB</button><button type="button" class="atbtn" data-at="@codex ">@CX</button><button type="button" class="atbtn" data-at="@豆包 ">@豆包</button></div>
+    <button class="primary" type="submit">发送</button>
+  </form>
+</div>
+
+<div class="refs" id="refs"></div>
+</div>
+
+<div class="modal" id="logModal">
+  <div class="mbox">
+    <div class="mhead">
+      <h2>AI 日志</h2>
+      <span class="badge" id="logCount">0 条</span>
+      <select id="logLevel"><option value="">全部级别</option><option>INFO</option><option>WARN</option><option>ERROR</option></select>
+      <select id="logTask"><option value="">全部任务</option></select>
+      <span class="spacer"></span>
+      <button type="button" id="btnCopyLogs">复制 JSONL</button>
+      <a href="/logs/download?limit=2000" download="workbench.log"><button type="button">下载</button></a>
+      <button type="button" id="btnCloseLogs">关闭</button>
+    </div>
+    <div class="mbody" id="logBody">加载中…</div>
+  </div>
+</div>
+
+<script>
+const ACTIVE_COLS = [
+  ["QUEUED", "排队中"],
+  ["ASSIGNED", "执行中"],
+  ["REVIEW_WAIT", "待互审"],
+  ["REVIEWING", "互审中"],
+  ["REWORK_QUEUED", "封驳返工"],
+  ["BLOCKED", "人工闸门"]
+];
+let state = null;
+let expanded = new Set();
+let showArchive = false;
+const oneLine = s => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+const cut = (s, n) => { s = String(s == null ? "" : s); return s.length > n ? s.slice(0, n) + "…" : s; };
+const short = (s, n) => cut(oneLine(s), n);
+
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const KIND_ROLE = {dispatch:"派单",assign:"派单",report:"执行",error:"执行异常",review:"审核",reject:"封驳",pass:"闭环",gate:"闸门",plan:"拆解",brief:"需求",note:"插话",tool:"工具",shared:"共享",attachment:"附件"};
+const agentName = id => (state?.agents || []).find(a => a.id === id)?.name || id || "-";
+const senderName = id => (state?.agents || []).find(a => a.id === id)?.name
+  || ({human:"先生",scheduler:"调度器",system:"调度器"}[id]) || id || "-";
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {});
+  return r.json();
+}
+
+function renderAgents() {
+  const el = document.getElementById("agents");
+  el.innerHTML = state.agents.map(a => {
+    const cur = state.busy[a.id];
+    const t = cur ? state.tasks.find(x => x.id === cur) : null;
+    const b = cur && cur.startsWith("B-") ? (state.briefs || []).find(x => x.id === cur) : null;
+    let st = "空闲", cls = "ast";
+    if (!a.ready) { st = a.free_tier && (state.desktop || {}).window_found ? "桌面版群聊中" : "待接入"; cls = "ast wait"; }
+    else if (b) { st = "拆解需求中 · " + b.id; cls = "ast busy"; }
+    else if (t && t.status === "REVIEWING") { st = "审核中 · " + t.id; cls = "ast review"; }
+    else if (t) { st = "执行中 · " + t.id; cls = "ast busy"; }
+    return `<div class="acard" style="--c:${esc(a.color)}">
+      <div class="atop"><span class="ab">${esc(a.badge)}</span><span class="aname">${esc(a.name)}</span><span class="${cls}">${esc(st)}</span></div>
+      <div class="adesc">${esc(cur ? (b ? b.text : (t ? t.title : cur)) : "空闲")}${state.backend === "api" ? ' · <b>' + esc(a.model) + '</b>' : ''}${a.skills || a.mcp ? ' · skill ' + esc(a.skills || 0) + ' / MCP ' + esc(a.mcp || 0) : ''}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderStats() {
+  const c = {};
+  state.tasks.forEach(t => c[t.status] = (c[t.status] || 0) + 1);
+  const bs = state.briefs || [];
+  const items = [["需求单", bs.length], ["已完成", c.DONE || 0], ["执行/审核", (c.ASSIGNED||0)+(c.REVIEWING||0)], ["等待您", (c.BLOCKED || 0) + bs.filter(x => x.status === "NEEDS_HUMAN").length]];
+  document.getElementById("stats").innerHTML = items.map(([k,v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("");
+}
+
+function renderGate() {
+  const bs = (state.briefs || []).filter(b => ["NEEDS_HUMAN", "WAITING_HUMAN"].includes(b.status));
+  const hint = document.getElementById("chatHint");
+  hint.className = "chathint" + (bs.length ? " waiting" : "");
+  hint.textContent = bs.length ? `等待确认 ${bs.length} · 群内回复继续` : "";
+  document.getElementById("gateBox").innerHTML = bs.map(b => {
+    const qs = (b.questions || []).concat(b.risk_flags || []).join("\n");
+    return `<div class="gate">
+      <h4>等待确认 · ${esc(b.id)}${b.gate_type ? " · " + esc(b.gate_type) : ""}</h4>
+      <div>${esc(short(b.text, 80))}</div>
+      ${qs ? `<div class="q" style="margin-top:6px">${esc(cut(qs, 220))}</div>` : ""}
+      ${b.reason ? `<div class="q" style="margin-top:6px">${esc(short(b.reason, 90))}</div>` : ""}
+      <div class="acts">
+        <button class="danger" data-gact="cancel" data-id="${esc(b.id)}">取消需求</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function renderCols() {
+  const groups = ACTIVE_COLS.map(([key, label]) => [label, state.tasks.filter(t => t.status === key)])
+                           .filter(([, ts]) => ts.length);
+  document.getElementById("cols").innerHTML = groups.length
+    ? groups.map(([label, ts]) => `<div class="col"><h3><span>${label}</span><span>${ts.length}</span></h3>` +
+        ts.map(t => card(t)).join("") + `</div>`).join("")
+    : `<div class="empty">无在途任务</div>`;
+  const hist = state.tasks.filter(t => t.status === "DONE" || t.status === "CANCELLED");
+  const done = hist.filter(t => t.status === "DONE").length;
+  document.getElementById("archiveBox").innerHTML = `<details class="arch" id="archDetails" ${showArchive ? "open" : ""}>
+    <summary>历史归档 ${hist.length} · 完成 ${done} / 取消 ${hist.length - done}${showArchive ? " ▾" : " ▸"}</summary>
+    ${hist.slice().reverse().map(t => `<div class="arow" title="${esc(t.id)}">
+      <span class="pill">${t.status === "DONE" ? "完成" : "取消"}</span>
+      <b title="${esc(t.title)}">${esc(t.title)}</b>
+      <span>#${esc(t.id.slice(-4))}</span>
+      <span>${esc([t.executor, t.reviewer].filter(Boolean).map(agentName).join(" → ") || "-")}</span>
+    </div>`).join("")}
+  </details>`;
+}
+
+function card(t) {
+  const rv = t.review;
+  const open = expanded.has(t.id);
+  const flow = [t.executor, t.reviewer].filter(Boolean).map(agentName).join(" → ");
+  const r = rv ? `<div class="verdict ${esc(rv.verdict)}" title="${esc(cut(oneLine(rv.summary), 200))}"><b>${esc(rv.verdict)}</b>${rv.score != null ? " " + esc(rv.score) : ""} · ${esc(short(rv.summary, 52))}</div>` : "";
+  const err = t.error ? `<div class="verdict REJECT" title="${esc(cut(oneLine(t.error), 200))}">${esc(short(t.error, 70))}</div>` : "";
+  const acts = t.status === "BLOCKED" ? `<div class="acts"><button class="green" data-act="approve" data-id="${esc(t.id)}">放行</button><button class="danger" data-act="cancel" data-id="${esc(t.id)}">取消</button></div>` : "";
+  return `<div class="tcard ${esc(t.status.toLowerCase())}">
+    <div class="ttitle" title="${esc(t.title)}">${esc(t.title)}</div>
+    <div class="tmeta"><span title="${esc(t.id)}">#${esc(t.id.slice(-4))}</span>${flow ? `<span>${esc(flow)}</span>` : ""}<span class="pill">R${t.round}</span></div>
+    ${err}${r}
+    <details ${open ? "open" : ""} data-tid="${esc(t.id)}"><summary>详情</summary>
+      <div class="pre"><b>要求</b> ${esc(cut(t.description || t.title, 800))}</div>
+      <div class="pre"><b>产出</b> ${esc(cut(t.output || "（尚未产出）", 1600))}</div>
+      ${t.artifact ? `<div class="pre"><b>成果</b> <a href="/artifacts/${encodeURI(t.artifact)}" target="_blank" style="color:var(--blue)">${esc(t.artifact)}</a></div>` : ""}
+    </details>
+    ${acts}
+  </div>`;
+}
+
+function renderFeed() {
+  document.getElementById("feedCount").textContent = state.events.length;
+  const evs = state.events.slice().reverse().slice(0, 60);
+  document.getElementById("feed").innerHTML = evs.map(e =>
+    `<div><span class="ts">${esc(e.ts.slice(11,19))}</span><code>${esc(e.event)}</code><span>${esc(e.task_id)} ${esc(e.data.status || e.data.verdict || e.data.error || "")}</span></div>`
+  ).join("");
+}
+
+function renderShared() {
+  const files = state.shared || [];
+  document.getElementById("sharedList").innerHTML =
+    `<h3>共享资料 <span class="badge">${files.length}</span></h3>` +
+    (files.length ? files.slice(0, 20).map(f =>
+      `<div class="artrow"><a href="/artifacts/${encodeURI(f.path)}" target="_blank" title="${esc(f.preview)}">${esc(f.name)}</a>` +
+      `<span class="aby">${esc(senderName(f.from))}</span>` +
+      `<span class="am">${(f.size / 1024).toFixed(1)}KB</span>` +
+      `<span class="am">${esc((f.mtime || "").slice(11, 19))}</span></div>`).join("") : "");
+}
+
+function renderArtifacts() {
+  const box = document.getElementById("arts");
+  const arts = (state.artifacts || []).filter(a => a.scope !== "shared");
+  if (!arts.length) { box.innerHTML = ""; return; }
+  box.innerHTML = `<h3>成果 <span class="badge">${arts.length}</span></h3>` +
+    arts.slice(0, 20).map(a => {
+      const rel = encodeURI(a.path);
+      return `<div class="artrow"><a href="/artifacts/${rel}" target="_blank">${esc(a.name)}</a>` +
+        `<span class="am">${esc(a.brief_id || "")}</span>` +
+        `<span class="am">${(a.size / 1024).toFixed(1)}KB</span>` +
+        `<span class="am">${esc((a.mtime || "").slice(11, 19))}</span></div>`;
+    }).join("");
+}
+
+function renderAttachments() {
+  const box = document.getElementById("attachBox");
+  const rows = state.attachments || [];
+  const links = (state.briefs || []).flatMap(b => (b.links || []).map(u => ({u, bid: b.id})));
+  if (!rows.length && !links.length) { box.innerHTML = ""; return; }
+  let html = "";
+  if (rows.length) html += `<h3>需求附件 <span class="badge">${rows.length}</span></h3>` +
+    rows.slice(0, 12).map(a =>
+      `<div class="artrow">${a.kind === "image" ? `<img class="thumb" src="${esc(a.url)}" alt="">` : ""}` +
+      `<a href="${esc(a.url)}" target="_blank">${esc(a.name)}</a>` +
+      `<span class="am">${esc(a.brief_id || "")}</span>` +
+      `<span class="am">${(a.size / 1024).toFixed(1)}KB</span></div>`).join("");
+  if (links.length) html += `<h3>参考链接 <span class="badge">${links.length}</span></h3>` +
+    links.slice(0, 12).map(x =>
+      `<div class="artrow"><a href="${esc(x.u)}" target="_blank">${esc(cut(x.u, 64))}</a>` +
+      `<span class="am">${esc(x.bid)}</span></div>`).join("");
+  box.innerHTML = html;
+}
+
+function renderChat() {
+  const msgs = state.messages || [];
+  const sel = document.getElementById("chatFilter");
+  const cur = sel.value;
+  const opts = ['<option value="">全部话题</option>']
+    .concat((state.briefs || []).map(b => `<option value="${esc(b.id)}">${esc(b.id)} · 需求：${esc((b.text || '').slice(0, 22))}</option>`))
+    .concat(state.tasks.map(t => `<option value="${esc(t.id)}">${esc(t.id)} · ${esc(t.title)}</option>`));
+  if (sel.innerHTML !== opts.join("")) sel.innerHTML = opts.join("");
+  sel.value = cur;
+  document.getElementById("chatCount").textContent = msgs.length + " 条";
+  const list = document.getElementById("chatlist");
+  const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+  const shown = sel.value ? msgs.filter(m => m.task_id === sel.value) : msgs;
+  list.innerHTML = shown.map(m => {
+    const a = state.agents.find(x => x.id === m.from) || state.agents.find(x => x.id === m.actor);
+    const human = m.from === "human" || m.actor === "human";
+    const av = a ? a.badge : (human ? "先生" : "调度");
+    const who = a ? a.name : (human ? "先生" : "调度器");
+    const color = a ? a.color : "";
+    const role = m.role || KIND_ROLE[m.kind] || "";
+    const cls = (m.from === "system" || m.from === "scheduler") ? "scheduler" : esc(m.from);
+    const t = state.tasks.find(x => x.id === m.task_id);
+    const tag = t ? t.id + " · " + t.title : (m.task_id || "");
+    return `<div class="msg ${cls} kind-${esc(m.kind)}">
+      <div class="mav" style="${color ? 'background:' + esc(color) + ';color:#0b0f17' : ''}" title="${esc(who)}">${esc(av)}</div>
+      <div class="mbody"><div class="mhead"><b>${esc(who)}</b>${role ? `<span class="mrole">${esc(role)}</span>` : ""}<span>${esc((m.ts || '').slice(11, 19))}</span>${tag ? `<span>· ${esc(tag)}</span>` : ""}</div>
+      <div class="mtext">${esc(m.text)}</div></div></div>`;
+  }).join("");
+  if (nearBottom) list.scrollTop = list.scrollHeight;
+}
+
+function renderDesktop() {
+  const d = state.desktop || {};
+  const w = document.getElementById("dbWindow");
+  if (!w) return;
+  w.textContent = d.window_found
+    ? (d.waiting ? "窗口就绪 · 等回答 " + (d.waiting_sec || 0) + "s" : "窗口就绪")
+    : "未找到豆包窗口";
+  w.className = "dbstate" + (d.window_found ? "" : " off");
+  document.getElementById("dbCapture").checked = !!d.auto_capture;
+  document.getElementById("dbAutoSend").checked = !!d.auto_send;
+  document.getElementById("dbMsg").textContent = d.last_error ||
+    (d.waiting ? "在豆包里点「复制」，回答自动进群聊" : (d.last_reply ? "最近回答已回灌" : ""));
+}
+
+function render() {
+  const mode = document.getElementById("mode");
+  mode.textContent = state.live
+    ? (state.backend === "api" ? "LIVE" : "LIVE · CLI")
+    : "DRY-RUN";
+  mode.className = "badge " + (state.live ? "live" : "dry");
+  const ac = document.getElementById("autoClose");
+  if (ac && document.activeElement !== ac) ac.checked = !!state.auto_close;
+  const ctrl = document.getElementById("btnCtrl");
+  ctrl.textContent = state.paused ? "开始派单" : "暂停派单";
+  ctrl.className = state.paused ? "primary" : "";
+  document.getElementById("updated").textContent = new Date().toLocaleTimeString("zh-CN", {hour12:false});
+  renderAgents(); renderStats(); renderGate(); renderCols(); renderFeed(); renderChat(); renderDesktop(); renderShared(); renderArtifacts(); renderAttachments();
+}
+
+async function refresh() {
+  try { state = await api("/api/state"); render(); } catch (e) { console.warn(e); }
+}
+
+let briefFiles = [], briefLinks = [];
+const bmsg = (msg, ok) => { const e = document.getElementById("briefMsg"); e.textContent = msg; e.className = "bmsg " + (ok ? "ok" : "err"); };
+function renderChips() {
+  document.getElementById("fileChips").innerHTML = briefFiles.map((f, i) =>
+    `<span class="chip">${esc(cut(f.name, 28))} · ${(f.size / 1024).toFixed(0)}KB <b data-fi="${i}" title="移除">×</b></span>`).join("");
+  document.getElementById("linkChips").innerHTML = briefLinks.map((u, i) =>
+    `<span class="chip">${esc(cut(u, 46))} <b data-li="${i}" title="移除">×</b></span>`).join("");
+}
+function fileToB64(f) {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(",")[1] || "");
+    r.onerror = () => rej(new Error("读取失败：" + f.name));
+    r.readAsDataURL(f);
+  });
+}
+function addLink() {
+  const el = document.getElementById("briefLink"), u = el.value.trim();
+  if (!u) return;
+  if (!/^https?:\/\//i.test(u)) { bmsg("链接需以 http:// 或 https:// 开头", false); return; }
+  if (briefLinks.length >= 10) { bmsg("最多 10 条链接", false); return; }
+  if (!briefLinks.includes(u)) briefLinks.push(u);
+  el.value = ""; renderChips(); bmsg("已加入链接：" + cut(u, 50), true);
+}
+document.getElementById("briefFiles").addEventListener("change", e => {
+  const all = Array.from(e.target.files || []);
+  briefFiles = all.slice(0, 5);
+  if (all.length > 5) bmsg("最多 5 个附件，已取前 5 个", false);
+  renderChips();
+});
+document.getElementById("fileChips").addEventListener("click", e => {
+  const i = e.target.dataset.fi;
+  if (i !== undefined) { briefFiles.splice(+i, 1); renderChips(); }
+});
+document.getElementById("linkChips").addEventListener("click", e => {
+  const i = e.target.dataset.li;
+  if (i !== undefined) { briefLinks.splice(+i, 1); renderChips(); }
+});
+document.getElementById("btnAddLink").addEventListener("click", addLink);
+document.getElementById("briefLink").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); addLink(); }
+});
+document.getElementById("briefForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const el = document.getElementById("briefText"), text = el.value.trim();
+  if (!text) return;
+  const btn = document.getElementById("briefSubmit");
+  btn.disabled = true; btn.textContent = "提交中…";
+  try {
+    const attachments = [];
+    for (const f of briefFiles) attachments.push({name: f.name, content: await fileToB64(f)});
+    const r = await api("/api/briefs", {text, attachments, links: briefLinks});
+    if (!r.ok) bmsg(r.error || "提交失败", false);
+    else {
+      el.value = ""; briefFiles = []; briefLinks = [];
+      document.getElementById("briefFiles").value = "";
+      renderChips();
+      bmsg("需求已提交 " + r.brief_id + " · 附件 " + (r.attachments || []).length +
+           " 份 · 链接 " + (r.links || []).length + " 条", true);
+      refresh();
+    }
+  } catch (err) { bmsg("提交失败：" + err, false); }
+  btn.disabled = false; btn.textContent = "提交需求";
+});
+document.getElementById("gateBox").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-gact]");
+  if (!b) return;
+  const id = b.dataset.id, act = b.dataset.gact;
+  if (act === "cancel") await api(`/api/briefs/${encodeURIComponent(id)}/cancel`, {});
+  refresh();
+});
+
+document.getElementById("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const title = document.getElementById("title").value.trim();
+  const description = document.getElementById("desc").value.trim();
+  const assignee = document.getElementById("assignee").value || null;
+  if (!title) return;
+  await api("/api/tasks", {title, description, assignee});
+  document.getElementById("title").value = "";
+  document.getElementById("desc").value = "";
+  refresh();
+});
+
+document.getElementById("btnDemo").addEventListener("click", () => api("/api/demo", {}).then(refresh));
+document.getElementById("btnCtrl").addEventListener("click", () => api("/api/control", {action: state.paused ? "resume" : "pause"}).then(refresh));
+document.getElementById("cols").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-act]");
+  if (!b) return;
+  await api(`/api/tasks/${encodeURIComponent(b.dataset.id)}/${b.dataset.act}`, {});
+  refresh();
+});
+document.getElementById("cols").addEventListener("toggle", e => {
+  if (e.target.tagName !== "DETAILS") return;
+  const id = e.target.dataset.tid;
+  if (e.target.open) expanded.add(id); else expanded.delete(id);
+}, true);
+document.getElementById("archiveBox").addEventListener("toggle", e => {
+  if (e.target.id === "archDetails") showArchive = e.target.open;
+}, true);
+
+document.getElementById("chatForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const el = document.getElementById("chatText");
+  const text = el.value.trim();
+  if (!text) return;
+  const r = await api("/api/chat", {text});
+  el.value = "";
+  document.getElementById("chatFilter").value = "";
+  if (r.desktop && r.desktop.bridged) {
+    document.getElementById("dbMsg").textContent = r.desktop.sent
+      ? "已发到豆包桌面版，等它回答" : "已复制给豆包，去桌面版粘贴；回答点复制后自动回群聊";
+  }
+  refresh();
+});
+document.querySelectorAll(".atbtn").forEach(b => b.addEventListener("click", () => {
+  const el = document.getElementById("chatText");
+  el.value += b.dataset.at;
+  el.focus();
+}));
+document.getElementById("chatFilter").addEventListener("change", renderChat);
+
+async function dbPost(tail, body) {
+  try {
+    const r = await api("/api/doubao/desktop/" + tail, body || {});
+    document.getElementById("dbMsg").textContent = r.error || (
+      r.sent ? "已发到豆包，等回答" :
+      tail === "send" ? "已复制到剪贴板，去豆包粘贴" :
+      tail === "answer" ? "已回灌群聊" :
+      tail === "cancel" ? "已取消等待" : "设置已保存");
+    refresh();
+  } catch (e) {
+    document.getElementById("dbMsg").textContent = "桥接请求失败：" + e;
+  }
+}
+document.getElementById("dbCapture").addEventListener("change", e => dbPost("toggle", {auto_capture: e.target.checked}));
+document.getElementById("dbAutoSend").addEventListener("change", e => dbPost("toggle", {auto_send: e.target.checked}));
+document.getElementById("dbCopy").addEventListener("click", () => dbPost("send", {mode: "copy"}));
+document.getElementById("dbSend").addEventListener("click", () => dbPost("send", {mode: "send"}));
+document.getElementById("dbIngest").addEventListener("click", () => {
+  const t = document.getElementById("dbAnswer");
+  if (!t.value.trim()) { document.getElementById("dbMsg").textContent = "先把豆包回答粘贴到左边输入框"; return; }
+  dbPost("answer", {text: t.value.trim()});
+  t.value = "";
+});
+
+document.getElementById("sharedForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const n = document.getElementById("sharedName"), c = document.getElementById("sharedContent");
+  const r = await api("/api/shared", {path: n.value.trim(), content: c.value});
+  if (r.error) { alert(r.error); return; }
+  n.value = ""; c.value = "";
+  document.getElementById("sharedAdd").open = false;
+  refresh();
+});
+document.getElementById("ctxAdd").addEventListener("toggle", async e => {
+  if (!e.target.open) return;
+  const d = await api("/api/shared");
+  document.getElementById("ctxBox").textContent = d.context || "（暂无共享上下文）";
+});
+
+refresh().then(() => {
+  const sel = document.getElementById("assignee");
+  state.agents.forEach(a => sel.add(new Option(a.name, a.id)));
+  document.getElementById("refs").innerHTML = "<details><summary>参考架构</summary>" + state.references.map(u => {
+    const m = u.match(/^(https:\/\/github\.com\/[^ ]+)/);
+    return m ? `<a href="${esc(m[1])}" target="_blank">${esc(u.split(" ")[0])}</a> ${esc(u.slice(m[1].length))}` : esc(u);
+  }).join("<br>") + "</details>";
+});
+let logRows = [];
+async function loadLogs(){
+  const q = new URLSearchParams({limit:"300"});
+  const lv = document.getElementById("logLevel").value;
+  const tid = document.getElementById("logTask").value;
+  if(lv) q.set("level", lv);
+  if(tid) q.set("task_id", tid);
+  const d = await fetch("/api/logs?" + q).then(r => r.json());
+  logRows = d.logs || [];
+  document.getElementById("logCount").textContent = d.count + " 条";
+  const body = document.getElementById("logBody");
+  body.innerHTML = logRows.length ? logRows.map(r => `
+    <div class="lrow">
+      <span class="ts">${esc(String(r.ts || "").slice(11,23))}</span>
+      <span class="lv ${esc(r.level)}">${esc(r.level)}</span>
+      <span class="ev">${esc(r.event)}</span>
+      <span class="sm">${esc(r.agent_name || r.agent || r.role || "system")}${r.result ? " · " + esc(r.result) : ""}｜${esc(r.summary || "")}</span>
+      <span class="du">${r.duration_ms != null ? esc(r.duration_ms) + "ms" : ""}</span>
+    </div>`).join("") : "暂无日志";
+}
+document.getElementById("btnLogs").addEventListener("click", () => {
+  const sel = document.getElementById("logTask");
+  sel.innerHTML = '<option value="">全部任务</option>' + state.tasks.map(t =>
+    `<option value="${esc(t.id)}">${esc(t.id)} · ${esc(t.title)}</option>`).join("");
+  document.getElementById("logModal").classList.add("open");
+  loadLogs();
+});
+document.getElementById("btnCloseLogs").addEventListener("click", () =>
+  document.getElementById("logModal").classList.remove("open"));
+document.getElementById("logModal").addEventListener("click", e => {
+  if(e.target.id === "logModal") e.target.classList.remove("open");
+});
+document.getElementById("logLevel").addEventListener("change", loadLogs);
+document.getElementById("logTask").addEventListener("change", loadLogs);
+document.getElementById("btnCopyLogs").addEventListener("click", async () => {
+  const txt = logRows.map(r => JSON.stringify(r)).join("\n");
+  try{ await navigator.clipboard.writeText(txt); alert("已复制 " + logRows.length + " 条 JSONL 日志，可直接粘贴给 AI 分析"); }
+  catch(e){ alert("复制失败，请用「下载完整日志」"); }
+});
+setInterval(refresh, 1200);
+
+document.getElementById("autoClose").addEventListener("change", e =>
+  api("/api/browser/auto_close", {enabled: e.target.checked}).then(refresh));
+
+(function () {
+  const TAB = (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID() : ("tab-" + Date.now() + "-" + Math.random().toString(36).slice(2));
+  const body = JSON.stringify({tab: TAB});
+  let timer = null, gap = 3000;
+  const beat = () => fetch("/api/browser/heartbeat", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body, keepalive: true
+  }).then(r => r.json()).then(d => {
+    const g = d && d.heartbeat_sec ? d.heartbeat_sec * 1000 : 3000;
+    if (g !== gap) { gap = g; clearInterval(timer); timer = setInterval(beat, gap); }
+  }).catch(() => {});
+  const leave = () => {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon("/api/browser/leave", new Blob([body], {type: "application/json"}));
+    } else {
+      fetch("/api/browser/leave", {method: "POST", headers: {"Content-Type": "application/json"},
+            body, keepalive: true}).catch(() => {});
+    }
+  };
+  beat();
+  timer = setInterval(beat, gap);
+  window.addEventListener("pagehide", leave);
+  window.addEventListener("beforeunload", leave);
+})();
+</script>
+</body>
+</html>

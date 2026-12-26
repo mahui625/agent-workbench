@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一键配置 · 三 Agent 工作台</title>
+<style>
+:root{--bg:#0b0f17;--panel:#131a26;--panel2:#182132;--line:#263347;--tx:#e6edf7;--muted:#8b9bb4;--green:#34d399;--red:#f87171;--amber:#fbbf24;--blue:#38bdf8;--orange:#fb923c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:26px 20px 60px}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px}
+h1{font-size:22px;margin:0}
+a{color:var(--blue);text-decoration:none}
+a:hover{text-decoration:underline}
+.badge{padding:3px 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:12px}
+.badge.ok{color:var(--green);border-color:#1d5a45}
+.badge.custom{color:var(--amber);border-color:#6b511e}
+.spacer{flex:1}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin-bottom:16px}
+h2{font-size:16px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+.step{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;background:linear-gradient(135deg,#f97316,#ef4444);color:#fff;font-size:12px;font-weight:700}
+.sub{color:var(--muted);font-size:13px}
+ol{padding-left:22px;margin:8px 0}
+li{margin:6px 0}
+label{display:block;font-size:13px;color:var(--muted);margin:12px 0 6px}
+input,select{width:100%;font:inherit;background:var(--panel2);border:1px solid var(--line);border-radius:9px;color:var(--tx);padding:10px 12px;outline:none}
+input:focus,select:focus{border-color:#f97316}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--tx);padding:8px 14px;border-radius:9px;transition:.15s}
+button:hover{border-color:#4a6285}
+button.primary{background:linear-gradient(135deg,#f97316,#ea580c);border:none;color:#fff;font-weight:700;padding:11px 18px}
+button.primary:hover{filter:brightness(1.08)}
+button.sm{padding:5px 11px;font-size:12px}
+button:disabled{opacity:.5;cursor:not-allowed}
+.msg{margin-top:12px;padding:10px 13px;border-radius:9px;display:none;font-size:13px}
+.msg.ok{display:block;background:#0d3327;border:1px solid #1d5a45;color:#a7f3d0}
+.msg.err{display:block;background:#3b1d22;border:1px solid #7f2933;color:#fecaca}
+.tip{background:#1b2536;border-left:3px solid var(--orange);padding:10px 14px;border-radius:0 8px 8px 0;font-size:13px;color:#cbd5e1;margin-top:12px}
+code{background:#0b0f17;padding:2px 6px;border-radius:4px;font-size:12px;color:#fdba74}
+.agent{border:1px solid var(--line);border-radius:11px;padding:12px 14px;margin-top:10px;background:var(--panel2)}
+.agent .top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ab{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;font-weight:700;font-size:11px;color:#0b0f17;flex:0 0 auto}
+.aname{font-weight:700}
+.ameta{color:var(--muted);font-size:12px;flex:1 1 240px}
+.ameta b{color:var(--tx);font-weight:600}
+.acts{display:flex;gap:6px}
+.aform{display:none;margin-top:12px;border-top:1px dashed var(--line);padding-top:10px}
+.aform.open{display:block}
+details{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+summary{cursor:pointer;color:var(--blue);font-weight:600}
+.clistep{border:1px solid var(--line);border-radius:11px;padding:12px 14px;margin-top:10px;background:var(--panel2)}
+.clistep.done{border-color:#1d5a45}
+.cshead{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.csn{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#263347;font-size:12px;font-weight:700}
+.cswhy{color:var(--muted);font-size:12.5px;margin-top:6px}
+.cspath{font-size:12.5px;margin-top:6px;color:#cbd5e1}
+@media(max-width:640px){.row{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>⚙️ 一键配置</h1>
+  <span class="badge" id="status">检查中…</span>
+  <span class="spacer"></span>
+  <a href="/">← 返回工作台看板</a>
+</header>
+
+<div class="card">
+  <h2><span class="step">1</span> 申请一个 API Key（共用默认，约 1 分钟）</h2>
+  <ol>
+    <li>点开 <a href="https://platform.deepseek.com/api_keys" target="_blank">DeepSeek 开放平台 · API Keys</a>（手机号/微信注册，国内直连）</li>
+    <li>点「创建 API Key」，名字随便填（例如 <code>agent-workbench</code>）</li>
+    <li>复制弹出的 <code>sk-</code> 开头那一串，<strong>只复制一次，关掉后看不全</strong>；充值 1～10 元就够几位 Agent 聊很久</li>
+  </ol>
+  <div class="tip">💡 这一个 Key 会作为各 Agent 的默认通道；下面还能给任意 Agent 单独换模型或换 Key，没单独填的自动沿用这里。</div>
+</div>
+
+<div class="card">
+  <h2><span class="step">2</span> 粘贴 Key（共用默认）</h2>
+  <form id="f">
+    <label>API Key（sk- 开头；留空则只修改下面的模型/地址）</label>
+    <input id="key" type="password" placeholder="把刚才复制的 sk-... 粘贴到这里" autocomplete="off" spellcheck="false">
+    <div class="row">
+      <div>
+        <label>默认模型线路</label>
+        <select id="preset">
+          <option value="https://api.deepseek.com/v1|deepseek-chat">DeepSeek 官方 · deepseek-chat（推荐）</option>
+          <option value="https://sub.api2business.com/v1|gpt-6.3-astra">api2business 中转 · gpt-6.3-astra</option>
+          <option value="https://ark.cn-beijing.volces.com/api/v3|doubao-seed-2-2-turbo-261215">火山方舟 · 免费额度 · 豆包 doubao-seed-2-2-turbo</option>
+          <option value="custom">其他 OpenAI 兼容接口…</option>
+        </select>
+      </div>
+      <div>
+        <label>默认模型名</label>
+        <input id="model" value="deepseek-chat" list="modelList">
+      </div>
+    </div>
+    <div id="customWrap" style="display:none">
+      <label>默认接口地址（以 /v1 结尾）</label>
+      <input id="base" placeholder="https://api.example.com/v1">
+    </div>
+    <datalist id="modelList">
+      <option value="deepseek-chat"><option value="deepseek-reasoner">
+      <option value="gpt-6.3-astra"><option value="gpt-4o-mini"><option value="qwen-plus">
+      <option value="doubao-seed-2-2-turbo-261215"><option value="doubao-seed-2-1-pro-260915">
+      <option value="doubao-seed-evolving"><option value="doubao-seedream-5-5-261028">
+    </datalist>
+    <div style="margin-top:18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <button class="primary" type="submit" id="btn">✅ 一键配置并连通测试</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </form>
+  <div class="tip">🔒 隐私：Key 只保存在本机 <code>.local.env</code> 与 <code>agents.local.json</code>，不写进 <code>config.json</code>、不上传、不随看板分享；页面只显示尾号 4 位。</div>
+</div>
+
+<div class="card">
+  <h2><span class="step">3</span> 给单个 Agent 单独配模型（可选）</h2>
+  <p class="sub">三种玩法随您挑：<strong>共用同一个 Key 换不同模型</strong>（只填模型名）／<strong>给某位换另一条线路</strong>（填地址+模型）／<strong>给某位单独 Key</strong>（全填）。留空的项自动沿用上面的共用默认。</p>
+  <div class="tip" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <span>🆓 豆包走火山方舟 <strong>免费额度</strong>：每款豆包语言模型首开赠 50 万 tokens，协作计划每日重置免费额度；API Key 免费申请、不绑卡，额度内不收费。</span>
+    <button class="sm" type="button" id="btnDoubao">免费接入豆包</button>
+    <a href="https://ark.volcengine.com/region:cn-beijing/apikey" target="_blank">免费领 Key</a>
+    <a href="https://console.volcengine.com/ark" target="_blank">方舟控制台 · 开通模型</a>
+  </div>
+  <div class="msg" id="doubaoMsg"></div>
+  <div id="agentList"></div>
+  <div class="tip" style="margin-top:12px">
+    🖥️ <strong>连 Key 都不想领？</strong> 豆包桌面版已装在本机：回<a href="/">看板</a>，在群聊里 <code>@豆包</code> 或点「复制给豆包」，到豆包窗口粘贴；在它的回答上点「复制」，回答会自动回灌群聊，署名豆包。零 Key、零注册、零费用，不动客户端登录态。
+  </div>
+</div>
+
+<div class="card">
+  <h2><span class="step">4</span> 放一个真实任务验证</h2>
+  <p class="sub">配置好后点这里，会放一个「不碰文件」的小任务，看已就绪的 Agent 在群里真实走完 <strong>派单 → 执行 → 对方审核 → PASS</strong>：</p>
+  <div style="margin-top:12px"><button type="button" id="btnTest" disabled>🚀 放一个真实小任务试试</button></div>
+</div>
+
+<div class="card" id="cliCard">
+  <h2><span class="step">5</span> CLI 直连就绪</h2>
+  <p class="sub">切到 CLI 后端后不再走共用 API，<code>run_agent</code> 直接拉起带 CLI 命令的软件本体，各自原生 skill / MCP 由自己的 CLI 加载；豆包没有 CLI 命令，此通道下自动不参与。前两步属于先生的账号与安全中心，工作台只做引导与状态记录。</p>
+  <div id="cliSteps"></div>
+  <div class="tip" id="cliNote"></div>
+  <div class="msg" id="cliMsg"></div>
+  <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">
+    <button type="button" id="btnLogin">拉起登录终端</button>
+    <button type="button" id="btnCli">切到 CLI 后端</button>
+    <button type="button" id="btnApi">切回 API 通道</button>
+  </div>
+  <details>
+    <summary>另外两位的凭据备注</summary>
+    <ol>
+      <li><strong>DeepSeek Harness</strong>：把 Key 导出到环境变量再启动工作台：<code>$env:DEEPSEEK_API_KEY="sk-..."</code>（PowerShell，仅当前窗口有效）。</li>
+      <li><strong>Codex</strong>：执行 <code>codex login</code> 用 ChatGPT 账号登录，或用 CC Switch 切可用线路。当前 config.toml 的千帆 Coding Plan 接口返回 404（新版 Codex 不支持 chat 协议，且该套餐按官方条款仅限编程工具内使用，不适合自动派单），建议换线路。</li>
+    </ol>
+  </details>
+</div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let S = {};
+function show(el, msg, ok){ el.textContent = msg; el.className = "msg " + (ok ? "ok" : "err"); }
+async function load(){
+  try{
+    S = await fetch("/api/setup").then(x=>x.json());
+    const anyReady = S.configured || Object.values(S.agents || {}).some(a=>a.has_key);
+    $("status").textContent = anyReady ? "已配好 · " + S.backend.toUpperCase() : "未配置";
+    $("status").className = "badge" + (anyReady ? " ok" : "");
+    $("btnTest").disabled = !anyReady;
+    $("base").value = S.base; $("model").value = S.model;
+    const pv = S.base + "|" + S.model;
+    const opt = [...$("preset").options].find(o=>o.value===pv);
+    $("preset").value = opt ? pv : "custom";
+    $("customWrap").style.display = $("preset").value==="custom" ? "block" : "none";
+    renderAgents();
+    loadCli();
+  }catch(e){ $("status").textContent = "服务未连接"; }
+}
+function renderAgents(){
+  const box = $("agentList");
+  box.innerHTML = Object.entries(S.agents || {}).map(([id,a])=>`
+    <div class="agent" data-id="${esc(id)}">
+      <div class="top">
+        <span class="ab" style="background:${esc(a.color)}">${esc(a.badge)}</span>
+        <span class="aname">${esc(a.name)}</span>
+        <span class="badge ${a.ready ? 'ok' : 'custom'}">${a.ready ? '已就绪' : '待接入'}</span>
+        ${a.free_tier ? '<span class="badge ok">免费额度</span>' : ''}
+        <span class="badge ${a.custom ? 'custom' : 'ok'}">${a.custom ? '已单独配置' : '沿用共用'}</span>
+        <span class="ameta">模型 <b>${esc(a.model)}</b> · 接口 <b>${esc(a.base)}</b> · Key <b>${a.has_key ? esc(a.key_tail) : '未配'}</b>${a.ready ? '' : ' · <b>' + esc(a.ready_note || '') + '</b>'}</span>
+        <span class="acts">
+          <button type="button" class="sm" data-act="toggle">单独设置</button>
+          ${a.custom ? '<button type="button" class="sm" data-act="clear">恢复共用</button>' : ''}
+        </span>
+      </div>
+      <div class="aform">
+        <div class="row">
+          <div><label>模型名（留空沿用共用）</label><input class="amodel" value="${esc(a.custom_keys.includes('model') ? a.model : '')}" placeholder="${esc(S.model)}" list="modelList"></div>
+          <div><label>接口地址（留空沿用共用）</label><input class="abase" value="${esc(a.custom_keys.includes('base') ? a.base : '')}" placeholder="${esc(S.base)}"></div>
+        </div>
+        <label>单独 API Key（留空沿用共用 Key，不会显示明文）</label>
+        <input class="akey" type="password" placeholder="可留空，沿用共用的 ${esc(S.key_tail || 'Key')}" autocomplete="off" spellcheck="false">
+        <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button type="button" class="primary sm" data-act="save">保存并连通测试</button>
+          <button type="button" class="sm" data-act="cancel">收起</button>
+        </div>
+        <div class="msg"></div>
+      </div>
+    </div>`).join("");
+  // 支持通过 URL 参数预填某个 Agent 的单独配置，打开页面即可只补 Key
+  const q = new URLSearchParams(location.search);
+  const qa = q.get("agent"), qbase = q.get("base"), qmodel = q.get("model");
+  if (qa) {
+    const card = box.querySelector(`.agent[data-id="${CSS.escape(qa)}"]`);
+    if (card) {
+      card.querySelector(".aform").classList.add("open");
+      if (qbase) card.querySelector(".abase").value = qbase;
+      if (qmodel) card.querySelector(".amodel").value = qmodel;
+    }
+  }
+}
+$("agentList").addEventListener("click", async e=>{
+  const btn = e.target.closest("button[data-act]");
+  if(!btn) return;
+  const card = btn.closest(".agent"), id = card.dataset.id, act = btn.dataset.act, form = card.querySelector(".aform");
+  if(act === "toggle"){ form.classList.toggle("open"); return; }
+  if(act === "cancel"){ form.classList.remove("open"); return; }
+  const m = card.querySelector(".msg");
+  if(act === "clear"){
+    btn.disabled = true;
+    const r = await fetch("/api/setup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({scope:"clear_agent",agent_id:id})}).then(x=>x.json());
+    btn.disabled = false;
+    if(r.ok){ await load(); } else show(m, r.error || "恢复失败", false);
+    return;
+  }
+  if(act === "save"){
+    btn.disabled = true; btn.textContent = "测试中…";
+    const body = {scope:"agent", agent_id:id,
+      model: card.querySelector(".amodel").value.trim(),
+      base: card.querySelector(".abase").value.trim(),
+      key: card.querySelector(".akey").value.trim()};
+    const r = await fetch("/api/setup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(x=>x.json());
+    btn.disabled = false; btn.textContent = "保存并连通测试";
+    if(r.ok){ show(m, "✅ 已生效，模型回复：「" + r.reply + "」", true); card.querySelector(".akey").value=""; setTimeout(load, 400); }
+    else show(m, r.error || "保存失败", false);
+  }
+});
+$("btnDoubao").addEventListener("click", ()=>{
+  const card = $("agentList").querySelector('.agent[data-id="doubao"]');
+  if(!card){ show($("doubaoMsg"), "豆包尚未出现在配置列表，请刷新页面", false); return; }
+  const form = card.querySelector(".aform");
+  form.classList.add("open");
+  card.querySelector(".abase").value = "https://ark.cn-beijing.volces.com/api/v3";
+  card.querySelector(".amodel").value = "doubao-seed-2-2-turbo-261215";
+  card.scrollIntoView({behavior:"smooth", block:"center"});
+  card.querySelector(".akey").focus();
+  show($("doubaoMsg"), "已预填方舟免费线路与 turbo 模型，只需粘贴免费申请的 ARK_API_KEY 再点「保存并连通测试」；额度内不收费", true);
+});
+$("preset").addEventListener("change", ()=>{
+  const v = $("preset").value;
+  if(v !== "custom"){ const [b,m] = v.split("|"); $("base").value=b; $("model").value=m; }
+  $("customWrap").style.display = v==="custom" ? "block" : "none";
+});
+$("f").addEventListener("submit", async e=>{
+  e.preventDefault();
+  $("btn").disabled = true; $("btn").textContent = "正在连通测试…";
+  try{
+    const r = await fetch("/api/setup", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({scope:"global", key:$("key").value.trim(), base:$("base").value.trim(), model:$("model").value.trim()})
+    }).then(x=>x.json());
+    if(r.ok){ show($("msg"), "✅ 共用配置已生效！模型回复：「" + r.reply + "」。需要给某个 Agent 单独换模型的话，到下面第 3 步设置～", true); $("key").value=""; await load(); }
+    else show($("msg"), r.error || "配置失败", false);
+  }catch(err){ show($("msg"), "连接失败：" + err, false); }
+  $("btn").disabled = false; $("btn").textContent = "✅ 一键配置并连通测试";
+});
+let CLI = {};
+async function loadCli(){
+  try{
+    CLI = await fetch("/api/cli/status").then(x=>x.json());
+    $("cliSteps").innerHTML = (CLI.steps||[]).map((s,i)=>`
+      <div class="clistep ${s.done?"done":""}">
+        <div class="cshead">
+          <span class="csn">${i+1}</span><b>${esc(s.label)}</b>
+          <span class="badge ${s.done?"ok":""}">${s.done?"已就绪":"待处理"}</span>
+          <span class="spacer"></span>
+          ${!s.done && s.key==="reg_allowed" ? '<button type="button" class="sm" data-confirm="reg_allowed">我已放行</button>' : ""}
+          ${!s.done && s.key==="logged_in" ? '<button type="button" class="sm" data-confirm="logged_in">我已登录</button>' : ""}
+          ${!s.done && s.key==="backend_cli" ? '<button type="button" class="sm" data-backend="cli">切到 CLI 后端</button>' : ""}
+        </div>
+        <div class="cswhy">${esc(s.why)}</div>
+        ${s.where?`<div class="cspath">路径：<code>${esc(s.where)}</code></div>`:""}
+        ${s.cmd?`<div class="cspath">命令：<code>${esc(s.cmd)}</code> <button type="button" class="sm" data-copy="1">复制</button> · 进去输入 <code>/login</code></div>`:""}
+      </div>`).join("");
+    const ag = (CLI.agents||[]).map(a=>`${esc(a.name)} ${a.exe_ok?"✓":"路径缺失"}`).join(" · ");
+    $("cliNote").textContent = CLI.note + " 当前后端：" + (CLI.backend||"-").toUpperCase() + " · 程序检测：" + ag;
+  }catch(e){ $("cliSteps").textContent = "状态读取失败"; }
+}
+async function confirmStep(key){
+  const r = await fetch("/api/cli/confirm",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key,value:true})}).then(x=>x.json());
+  show($("cliMsg"), r.ok ? "已记录：" + key : (r.error||"记录失败"), !!r.ok);
+  await load();
+}
+async function switchBackend(b){
+  const r = await fetch("/api/backend",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({backend:b})}).then(x=>x.json());
+  let msg = b==="cli" ? "已切到 CLI 后端" : "已切回 API 通道（原 CLI 配置仍留在本机）";
+  if(b==="cli" && !r.cli_ready) msg += "；仍有未就绪步骤，未就绪的 Agent 会被闸门拦下并给出引导";
+  show($("cliMsg"), msg, !!r.ok);
+  await load();
+}
+$("cliSteps").addEventListener("click", async e=>{
+  const c = e.target.dataset.confirm;
+  if(c){ await confirmStep(c); return; }
+  if(e.target.dataset.backend){ await switchBackend(e.target.dataset.backend); return; }
+  if(e.target.dataset.copy){
+    try{ await navigator.clipboard.writeText(CLI.login_cmd||""); show($("cliMsg"),"命令已复制，粘贴到终端执行后输入 /login",true); }
+    catch(err){ show($("cliMsg"),"复制失败，请手动选中上方命令",false); }
+  }
+});
+$("btnLogin").addEventListener("click", async ()=>{
+  const r = await fetch("/api/cli/login",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}).then(x=>x.json());
+  show($("cliMsg"), r.ok ? "已拉起登录终端，在里面输入 /login 完成登录；若窗口没弹出，复制上方命令手动执行" : (r.detail||"拉起失败"), !!r.ok);
+});
+$("btnCli").addEventListener("click", ()=>switchBackend("cli"));
+$("btnApi").addEventListener("click", ()=>switchBackend("api"));
+$("btnTest").addEventListener("click", async ()=>{
+  await fetch("/api/tasks", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
+    title:"一句话说明环形互审的价值（真实闭环）",
+    description:"只用一句不超过40个汉字的话，说明多Agent环形互审为什么比单个Agent自己审自己更可靠。不要读写任何文件，不要调用任何工具，直接输出这一句话即可。"
+  })});
+  await fetch("/api/control", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"resume"})});
+  location.href = "/";
+});
+load();
+</script>
+</body>
+</html>
