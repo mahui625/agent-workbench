@@ -58,7 +58,10 @@ HTML_PATH = BASE / "index.html"
 SETUP_HTML = BASE / "setup.html"
 LOCAL_ENV_PATH = BASE / ".local.env"
 AGENTS_LOCAL_PATH = BASE / "agents.local.json"
+AGENTS_CUSTOM_PATH = BASE / "agents.custom.local.json"
 CLI_STATE_PATH = BASE / "cli.local.json"
+# 借鉴 Orca：Agent 列表支持运行时增删启停，版本号进入看板增量指纹。
+_AGENTS_REV = 0
 
 CFG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 AGENT_MAP = {a["id"]: a for a in CFG["agents"]}
@@ -233,13 +236,15 @@ def tail_jsonl(path, limit, match=None):
 
 
 def _runtime_sig():
-    """额度/冷却变化时让看板增量轮询失效（倒计时按 5s 粒度，避免每次都全量刷新）。"""
+    """额度/冷却变化时让看板增量轮询失效（倒计时按 5s 粒度，避免每次都全量刷新）。
+    Agent 列表有增删启停时追加 -aN 后缀，驱动看板刷新；初始 N=0 时输出与旧版一致。"""
     if not QUOTA_AWARE:
-        return "0"
+        return "0" if not _AGENTS_REV else "0-a%d" % _AGENTS_REV
     snap = runtime_snapshot()
-    return "%d-%s" % (sum(min(d["cooldown_left"], 99999) // 5 for d in snap.values()),
+    base = "%d-%s" % (sum(min(d["cooldown_left"], 99999) // 5 for d in snap.values()),
                       ",".join(str(round(d["quota_ratio"] * 1000)) if d["quota_ratio"] is not None else "-1"
                                for d in snap.values()))
+    return base if not _AGENTS_REV else base + "-a%d" % _AGENTS_REV
 
 
 def state_stamp(desktop=None):
@@ -468,6 +473,529 @@ def recompute_busy():
     for b in _OPEN_BRIEFS.values():
         if b["status"] == "DECOMPOSING" and b.get("planner") in BUSY:
             BUSY[b["planner"]] = b["id"]
+
+
+# ---------- Agent 目录与本机 CLI 发现（借鉴 Orca 的 agent 目录 + 本机探测 + 覆盖/停用） ----------
+# 参考 stablyai/orca（MIT）src/shared/agent-launch/catalog/tui-agent-config.ts：
+#   - 内置 agent 目录（detectCmd + 别名 + 启动方式）
+#   - 探测只看 PATH 与常见安装目录（不执行任何 CLI）
+#   - 支持自定义命令覆盖与停用列表
+# 工作台额外要求非交互（无头）执行：cmd_prefix + prompt_via 直接喂给 build_cmd。
+def _mk_preset(aid, name, badge, color, detect, cmd_prefix=(), prompt_via="arg",
+               stdin_flag="-", note="", skill_dirs=(), mcp_config=""):
+    return {"id": aid, "name": name, "badge": badge, "color": color,
+            "detect": list(detect), "cmd_prefix": list(cmd_prefix),
+            "prompt_via": prompt_via, "stdin_flag": stdin_flag,
+            "headless": bool(cmd_prefix), "note": note,
+            "skill_dirs": list(skill_dirs), "mcp_config": mcp_config}
+
+
+AGENT_PRESETS = [
+    # —— 已内置无头参数，可一键添加 ——
+    _mk_preset("claude", "Claude Code", "CC", "#d97757", ["claude"], ["claude", "-p"],
+               note="claude -p 非交互输出；如需放开工具权限可自行追加参数",
+               skill_dirs=["~/.claude/skills"]),
+    _mk_preset("codex", "Codex", "CX", "#a78bfa", ["codex"],
+               ["codex", "exec", "--json", "--skip-git-repo-check"], note="codex exec --json",
+               skill_dirs=["~/.codex/skills"], mcp_config="~/.codex/config.toml"),
+    _mk_preset("codebuddy", "CodeBuddy", "CB", "#fb923c", ["codebuddy", "cbc"],
+               ["codebuddy", "-p", "--output-format", "text", "--permission-mode", "dontAsk"],
+               note="codebuddy -p 非交互输出",
+               skill_dirs=["~/.workbuddy/skills"], mcp_config="~/.workbuddy/mcp.json"),
+    _mk_preset("dsh", "DeepSeek Harness", "DSH", "#38bdf8", ["dsh", "dsh-tui"],
+               ["dsh", "--profile", "headless", "--approval-policy", "never"],
+               prompt_via="stdin_arg", stdin_flag="-", note="headless profile，提示词走 stdin"),
+    _mk_preset("gemini", "Gemini CLI", "GM", "#4f8ff7", ["gemini"], ["gemini", "-p"],
+               note="gemini -p 非交互输出"),
+    _mk_preset("qwen", "Qwen Code", "QW", "#7c5cff", ["qwen"], ["qwen", "-p"],
+               note="qwen -p 非交互输出"),
+    _mk_preset("opencode", "OpenCode", "OC", "#f59e0b", ["opencode"], ["opencode", "run"],
+               note="opencode run 非交互执行"),
+    _mk_preset("cursor", "Cursor Agent", "CU", "#22d3ee", ["cursor-agent"], ["cursor-agent", "-p"],
+               note="cursor-agent -p 非交互输出"),
+    _mk_preset("copilot", "GitHub Copilot", "GH", "#8b95a5", ["copilot"], ["copilot", "-p"],
+               note="copilot -p；按需自行补充权限参数（如 --allow-all-tools）"),
+    _mk_preset("aider", "Aider", "AI", "#34d399", ["aider"],
+               ["aider", "--yes-always", "--message"], note="aider --message"),
+    _mk_preset("goose", "Goose", "GO", "#e879f9", ["goose"], ["goose", "run", "-t"],
+               note="goose run -t"),
+    # —— 仅探测（启动方式各异，添加时在自定义表单补全无头参数） ——
+    _mk_preset("openclaude", "OpenClaude", "OCL", "#f97316", ["openclaude"]),
+    _mk_preset("autohand", "Autohand", "AH", "#60a5fa", ["autohand"]),
+    _mk_preset("ante", "Ante", "AN", "#f43f5e", ["ante"]),
+    _mk_preset("trae", "TRAE", "TR", "#14b8a6", ["traecli"]),
+    _mk_preset("mimo", "MiMo Code", "MM", "#eab308", ["mimo"]),
+    _mk_preset("minimax", "MiniMax Code", "MX", "#ec4899", ["mcode"]),
+    _mk_preset("pi", "Pi", "PI", "#06b6d4", ["pi"]),
+    _mk_preset("omp", "OMP", "OM", "#84cc16", ["omp"]),
+    _mk_preset("prime-agent", "Prime Agent", "PA", "#6366f1", ["prime-agent"]),
+    _mk_preset("qoder", "Qoder", "QD", "#10b981", ["qodercli", "qoder"]),
+    _mk_preset("qoder-cn", "Qoder CN", "QC", "#059669", ["qoderclicn", "qodercn"]),
+    _mk_preset("antigravity", "Antigravity", "AG", "#8b5cf6", ["agy"]),
+    _mk_preset("kiro", "Kiro", "KR", "#f472b6", ["kiro-cli"]),
+    _mk_preset("crush", "Charm Crush", "CR", "#d946ef", ["crush"]),
+    _mk_preset("amp", "Amp", "AM", "#ef4444", ["amp"]),
+    _mk_preset("kilo", "Kilo Code", "KI", "#a3e635", ["kilo"]),
+    _mk_preset("auggie", "Auggie", "AU", "#2dd4bf", ["auggie"]),
+    _mk_preset("cline", "Cline", "CL", "#fb7185", ["cline"]),
+    _mk_preset("freebuff", "Freebuff", "FB", "#94a3b8", ["freebuff"]),
+    _mk_preset("codebuff", "Codebuff", "CF", "#facc15", ["codebuff"]),
+    _mk_preset("command-code", "Command Code", "CM", "#38bdf8", ["command-code"]),
+    _mk_preset("continue", "Continue", "CT", "#818cf8", ["cn"]),
+    _mk_preset("droid", "Droid", "DR", "#c084fc", ["droid"]),
+    _mk_preset("kimi", "Kimi", "KM", "#fda4af", ["kimi", "kimi-code"]),
+    _mk_preset("vibe", "Mistral Vibe", "VB", "#5eead4", ["vibe", "mistral-vibe"]),
+    _mk_preset("rovo", "Rovo Dev", "RV", "#60a5fa", ["acli"]),
+    _mk_preset("hermes", "Hermes", "HM", "#a78bfa", ["hermes"]),
+    _mk_preset("openclaw", "OpenClaw", "OL", "#fb7185", ["openclaw"]),
+    _mk_preset("grok", "Grok", "GK", "#e5e7eb", ["grok"]),
+    _mk_preset("muse", "Muse", "MU", "#f0abfc", ["muse"]),
+    _mk_preset("zcode", "ZCode", "ZC", "#34d399", ["zcode"]),
+    _mk_preset("devin", "Devin", "DV", "#93c5fd", ["devin"]),
+    _mk_preset("jcode", "jcode", "JC", "#fdba74", ["jcode"]),
+    _mk_preset("reasonix", "Reasonix", "RX", "#7dd3fc", ["reasonix"]),
+]
+AGENT_PRESET_MAP = {p["id"]: p for p in AGENT_PRESETS}
+AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,23}$")
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+AGENT_PALETTE = ["#38bdf8", "#34d399", "#f59e0b", "#a78bfa", "#f472b6", "#fb923c", "#22d3ee", "#84cc16"]
+# 这些名字已用于系统消息来源（发件人/调度器），不能让 Agent 占用
+RESERVED_AGENT_IDS = {"human", "scheduler", "system", "sys", "gate", "all", "none", "you", "unknown",
+                      "global", "assistant"}
+_DISC_LOCK = threading.RLock()
+_DISC_CACHE = {"at": 0.0, "data": None}
+_DISC_TTL = 60.0
+BASE_AGENT_IDS = {a["id"] for a in CFG["agents"]}
+CUSTOM_AGENT_IDS = set()
+
+
+def load_agents_custom():
+    """本机自定义 Agent 定义与停用列表；独立文件，不进 config.json 与发布副本。"""
+    if AGENTS_CUSTOM_PATH.exists():
+        try:
+            d = json.loads(AGENTS_CUSTOM_PATH.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                agents = [a for a in (d.get("agents") or []) if isinstance(a, dict) and a.get("id")]
+                disabled = [str(x) for x in (d.get("disabled") or []) if x]
+                return {"agents": agents, "disabled": disabled}
+        except Exception:
+            pass
+    return {"agents": [], "disabled": []}
+
+
+def save_agents_custom(data):
+    tmp = AGENTS_CUSTOM_PATH.with_name(AGENTS_CUSTOM_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, AGENTS_CUSTOM_PATH)
+    try:
+        AGENTS_CUSTOM_PATH.chmod(0o600)
+    except Exception:
+        pass
+
+
+def _base_agents():
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    return [a for a in (cfg.get("agents") or []) if isinstance(a, dict) and a.get("id")]
+
+
+def _merged_agents():
+    base = _base_agents()
+    custom = load_agents_custom()
+    disabled = set(custom["disabled"])
+    out, seen = [], set()
+    for a in list(base) + list(custom["agents"]):
+        aid = str(a.get("id") or "")
+        if not aid or aid in seen or aid in disabled:
+            continue
+        seen.add(aid)
+        out.append(a)
+    return out, {str(a["id"]) for a in base}, {str(a["id"]) for a in custom["agents"]}, disabled
+
+
+def _merged_ring(ids, old):
+    """互审环：成员不变且旧环完整时保持原顺序；成员增删后按 Agent 列表顺序重建并闭合。"""
+    ids = list(ids)
+    if len(ids) < 2:
+        return {}
+    if isinstance(old, dict) and len(old) == len(ids) and set(old) == set(ids) and all(
+            old.get(k) in ids for k in ids):
+        return dict(old)
+    return {ids[i]: ids[(i + 1) % len(ids)] for i in range(len(ids))}
+
+
+def reload_agents(reason="", bump=True):
+    """重建运行时 Agent 表、互审环、能力来源与忙碌锁；内置 + 自定义 + 停用一次合并。"""
+    global AGENT_MAP, RING, CAP_SOURCES, _AGENTS_REV, BASE_AGENT_IDS, CUSTOM_AGENT_IDS
+    agents, base_ids, custom_ids, disabled = _merged_agents()
+    CFG["agents"] = agents
+    AGENT_MAP = {a["id"]: a for a in agents}
+    RING = _merged_ring([a["id"] for a in agents], RING)
+    CFG["review_ring"] = RING
+    BASE_AGENT_IDS = base_ids
+    CUSTOM_AGENT_IDS = custom_ids
+    caps = dict(CFG.get("agent_capabilities") or {})
+    for a in agents:
+        aid = a["id"]
+        old = caps.get(aid) or {}
+        if aid not in caps or a.get("skill_dirs") or a.get("mcp_config"):
+            caps[aid] = {
+                "skill_dirs": list(a.get("skill_dirs") or old.get("skill_dirs") or []),
+                "mcp_config": str(a.get("mcp_config") or old.get("mcp_config") or ""),
+            }
+    CAP_SOURCES = caps
+    for aid in AGENT_MAP:
+        AGENT_RUNTIME.setdefault(aid, {"cooldown_until": 0.0, "last_429_at": 0.0,
+                                       "quota_remaining_ratio": None, "quota_checked_at": 0.0})
+    recompute_busy()
+    if bump:
+        _AGENTS_REV += 1
+    _DISC_CACHE["data"] = None
+    if reason and reason != "startup" and "ai_log" in globals():
+        ai_log("INFO", "AGENTS_RELOAD", agent="system", result="OK",
+               summary="Agent 列表已更新：" + reason,
+               context={"agents": list(AGENT_MAP), "ring": RING, "disabled": sorted(disabled)})
+    return AGENT_MAP
+
+
+# 启动时先合并一次（此时用 config.json 的 review_ring 作环种子，版本号保持 0 与旧版等价）
+reload_agents("startup", bump=False)
+
+
+def _split_cmd_line(text):
+    """拆命令行：成对引号保护含空格路径，不吞反斜杠（避免 shlex posix 模式破坏 Windows 路径）。"""
+    out, buf, quote = [], [], ""
+    for ch in str(text or ""):
+        if quote:
+            if ch == quote:
+                quote = ""
+            else:
+                buf.append(ch)
+        elif ch in "\"'":
+            quote = ch
+        elif ch.isspace():
+            if buf:
+                out.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if quote:
+        raise ValueError("引号未闭合")
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
+def _default_agent_cwd():
+    """自定义 Agent 默认工作目录：workspace 存在则用之，否则退回工作台根目录。"""
+    p = BASE / "workspace"
+    return str(p) if p.is_dir() else str(BASE)
+
+
+def _clean_label(s, limit):
+    s = "".join(ch for ch in str(s or "") if ch not in "\r\n\t\x00").strip()
+    return s[:limit]
+
+
+def _parse_agent_payload(body):
+    """校验并生成自定义 Agent 定义；只写本机配置，绝不执行命令。"""
+    name = _clean_label(body.get("name"), 30)
+    aid = str(body.get("id") or "").strip()
+    if not name:
+        return None, "请填写 Agent 名称"
+    if not AGENT_ID_RE.match(aid):
+        return None, "ID 需以小写字母开头，仅含小写字母、数字、_ 或 -，长度 2–24"
+    if aid in RESERVED_AGENT_IDS:
+        return None, "ID「%s」是系统保留名，请换一个" % aid
+    badge = _clean_label(body.get("badge"), 4).upper() or name[:2].upper()
+    color = str(body.get("color") or "").strip()
+    if not HEX_COLOR_RE.match(color):
+        color = AGENT_PALETTE[sum(ord(c) for c in aid) % len(AGENT_PALETTE)]
+    raw_prefix = body.get("cmd_prefix")
+    if raw_prefix is None:
+        try:
+            cmd = _split_cmd_line(body.get("cmd"))
+            args = _split_cmd_line(body.get("args"))
+        except ValueError as e:
+            return None, "命令参数格式错误：%s" % e
+        raw_prefix = cmd + args
+    if not isinstance(raw_prefix, list) or not raw_prefix:
+        return None, "请填写启动命令（可执行文件路径或命令名）"
+    if len(raw_prefix) > 24:
+        return None, "启动参数最多 24 项"
+    parts = []
+    for x in raw_prefix:
+        if not isinstance(x, str) or not x.strip():
+            return None, "命令与参数不能包含空项"
+        if len(x) > 500 or any(c in x for c in "\r\n\x00"):
+            return None, "命令参数过长或包含控制字符"
+        parts.append(x.strip())
+    via = body.get("prompt_via") or "arg"
+    if via not in ("arg", "stdin_arg"):
+        return None, "提示词注入方式只支持 arg 或 stdin_arg"
+    stdin_flag = _clean_label(body.get("stdin_flag"), 30) or "-"
+    out_flag = _clean_label(body.get("out_flag"), 30)
+    if out_flag and (not out_flag.startswith("-") or " " in out_flag):
+        return None, "输出文件参数需以 - 开头且不含空格（如 -o）"
+    cwd = _clean_label(body.get("cwd"), 260)
+    if cwd:
+        if not Path(cwd).expanduser().is_dir():
+            return None, "工作目录不存在：%s" % cwd
+    else:
+        cwd = _default_agent_cwd()
+    skill_dirs = []
+    raw_dirs = body.get("skill_dirs")
+    if isinstance(raw_dirs, str):
+        raw_dirs = re.split(r"[;\n]+", raw_dirs)
+    for d in (raw_dirs or []):
+        d = _clean_label(d, 260)
+        if d and d not in skill_dirs:
+            skill_dirs.append(d)
+    if len(skill_dirs) > 12:
+        return None, "技能目录最多 12 个"
+    mcp_config = _clean_label(body.get("mcp_config"), 260)
+    persona = _clean_label(body.get("api_system"), 400) or (
+        "你是「%s」执行代理，收到任务就给出直接可用的产出，简洁分点；不要寒暄。" % name
+        + "需要联网资料或交付文件时按工具说明调用工具；若任务要求审核，严格按要求的 JSON 输出。")
+    return {
+        "id": aid, "name": name, "badge": badge, "color": color, "api_system": persona,
+        "cmd_prefix": parts, "prompt_via": via, "stdin_flag": stdin_flag, "out_flag": out_flag,
+        "cwd": cwd, "skill_dirs": skill_dirs, "mcp_config": mcp_config,
+    }, ""
+
+
+def _agent_in_flight(aid):
+    """该 Agent 是否正在执行、审核、拆解或被同伴求助；调用方需持有 LOCK。"""
+    for x in _ACTIVE.values():
+        if x.get("status") in ("ASSIGNED", "REVIEWING"):
+            if aid in (x.get("executor"), x.get("reviewer"), x.get("assignee")):
+                return x["id"]
+            for s in (x.get("race_slots") or []):
+                if aid in (s.get("executor"), s.get("reviewer")):
+                    return x["id"]
+    for b in _OPEN_BRIEFS.values():
+        if b.get("status") == "DECOMPOSING" and b.get("planner") == aid:
+            return b["id"]
+    if _HELPING.get(aid):
+        return str(_HELPING.get(aid))
+    return ""
+
+
+def _dir_command_map(d):
+    """扫一个目录，建立「可执行名 → 绝对路径」索引；只看文件名，不执行。"""
+    out = {}
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                try:
+                    if not e.is_file():
+                        continue
+                except OSError:
+                    continue
+                name = e.name
+                if os.name == "nt":
+                    stem, ext = os.path.splitext(name)
+                    if ext.lower() not in (".exe", ".cmd", ".bat", ".com"):
+                        continue
+                    key = stem.lower()
+                else:
+                    key = name.lower()
+                out.setdefault(key, e.path)
+    except OSError:
+        pass
+    return out
+
+
+def _extra_bin_dirs():
+    """常见安装目录兜底（服务进程 PATH 可能比登录 shell 短），对应当前平台。"""
+    home = Path.home()
+    env = os.environ
+    cands = []
+    if os.name == "nt":
+        for key, subs in (("APPDATA", ("npm",)), ("LOCALAPPDATA", ("pnpm", "Yarn/bin", "bun/bin")),
+                          ("ProgramData", ("chocolatey/bin",))):
+            root = env.get(key)
+            if root:
+                cands += [Path(root) / s for s in subs]
+        cands += [home / ".bun" / "bin", home / ".local" / "bin", home / ".cargo" / "bin",
+                  home / ".deno" / "bin", home / ".opencode" / "bin", home / ".claude" / "local"]
+    else:
+        cands += [home / ".local" / "bin", home / ".bun" / "bin", home / ".volta" / "bin",
+                  home / ".npm-global" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+    out = []
+    for p in cands:
+        try:
+            s = str(p)
+            if p.is_dir() and s not in out:
+                out.append(s)
+        except OSError:
+            continue
+    return out
+
+
+def discover_agents(force=False):
+    """探测本机已安装的 CLI Agent（只读文件名），合并目录预设、当前配置与停用状态。"""
+    nowts = time.time()
+    with _DISC_LOCK:
+        cached = _DISC_CACHE["data"]
+        if not force and cached is not None and nowts - _DISC_CACHE["at"] < _DISC_TTL:
+            return copy.deepcopy(cached)
+    path_dirs = []
+    for x in (os.environ.get("PATH") or "").split(os.pathsep):
+        x = x.strip().strip('"')
+        if x and x not in path_dirs and Path(x).is_dir():
+            path_dirs.append(x)
+    extra = [d for d in _extra_bin_dirs() if d not in path_dirs]
+    index = {}
+    for src, dirs in (("PATH", path_dirs), ("安装目录", extra)):
+        for d in dirs:
+            for k, v in _dir_command_map(d).items():
+                if k not in index:
+                    index[k] = (v, src)
+    agents = {a["id"]: a for a in CFG["agents"]}
+    custom = load_agents_custom()
+    disabled = set(custom.get("disabled") or [])
+    rows = []
+    for p in AGENT_PRESETS:
+        hp, src = "", ""
+        for nm in p["detect"]:
+            hit = index.get(str(nm).lower())
+            if hit:
+                hp, src = hit
+                break
+        a = agents.get(p["id"])
+        if a and a.get("cmd_prefix"):
+            exe = str(a["cmd_prefix"][0])
+            try:
+                if Path(exe).is_file():
+                    hp, src = exe, "已配置"
+            except OSError:
+                pass
+        if p["id"] in agents:
+            st = "added"
+        elif p["id"] in disabled:
+            st = "disabled"
+        elif hp:
+            st = "available" if p["headless"] else "needs_args"
+        else:
+            st = "missing"
+        rows.append({"id": p["id"], "name": p["name"], "badge": p["badge"], "color": p["color"],
+                     "detect": list(p["detect"]), "headless": p["headless"], "note": p["note"],
+                     "cmd_prefix": list(p["cmd_prefix"]), "prompt_via": p["prompt_via"],
+                     "stdin_flag": p["stdin_flag"], "found": bool(hp), "path": hp, "source": src,
+                     "state": st})
+    counts = {k: sum(1 for r in rows if r["state"] == k) for k in
+              ("added", "disabled", "available", "needs_args", "missing")}
+    data = {
+        "scanned_at": nowts, "ttl_sec": _DISC_TTL,
+        "path_dirs": len(path_dirs), "extra_dirs": extra, "counts": counts, "presets": rows,
+        "custom_agents": [{"id": a["id"], "name": a.get("name", a["id"]),
+                           "badge": a.get("badge", "?"), "color": a.get("color", "#38bdf8"),
+                           "disabled": a["id"] in disabled,
+                           "cmd": (a.get("cmd_prefix") or [""])[0]} for a in custom["agents"]],
+    }
+    with _DISC_LOCK:
+        _DISC_CACHE.update(at=nowts, data=data)
+    return copy.deepcopy(data)
+
+
+def _preset_agent_def(p, exe):
+    prefix = [exe] + list(p["cmd_prefix"][1:])
+    persona = ("你是「%s」执行代理，风格务实、注重可验证结论。收到任务就给出直接可用的产出，简洁分点；"
+               "不要寒暄。需要联网资料或交付文件时按工具说明调用工具；若任务要求审核，严格按要求的 JSON 输出。") % p["name"]
+    return {"id": p["id"], "name": p["name"], "badge": p["badge"], "color": p["color"],
+            "api_system": persona, "cmd_prefix": prefix, "prompt_via": p["prompt_via"],
+            "stdin_flag": p["stdin_flag"], "out_flag": "", "cwd": _default_agent_cwd(),
+            "skill_dirs": list(p.get("skill_dirs") or []), "mcp_config": p.get("mcp_config") or ""}
+
+
+def add_preset_agent(preset_id):
+    """按目录预设一键添加（调用方持有 LOCK）→ (agent, err, http_code)。"""
+    p = AGENT_PRESET_MAP.get(str(preset_id or ""))
+    if not p:
+        return None, "未知的预设：%s" % _clean_label(preset_id, 30), 404
+    custom = load_agents_custom()
+    agents, base_ids, custom_ids, disabled = _merged_agents()
+    if p["id"] in base_ids or p["id"] in custom_ids or p["id"] in disabled:
+        return None, "该 Agent 已存在或已停用，无需重复添加", 409
+    if not p["cmd_prefix"]:
+        return None, "该 CLI 尚未内置无头参数，请在自定义表单里填写启动命令与参数", 400
+    exe = p["cmd_prefix"][0]
+    if not Path(exe).is_file():
+        row = next((r for r in discover_agents()["presets"] if r["id"] == p["id"]), None)
+        if row and row.get("path") and Path(row["path"]).is_file():
+            exe = row["path"]
+    a = _preset_agent_def(p, exe)
+    custom["agents"].append(a)
+    custom["disabled"] = [x for x in custom["disabled"] if x != a["id"]]
+    save_agents_custom(custom)
+    reload_agents("添加 Agent " + a["name"])
+    return a, "", 200
+
+
+def add_custom_agent(body):
+    """手填自定义 Agent（调用方持有 LOCK）→ (agent, err, http_code)。"""
+    agent, err = _parse_agent_payload(body)
+    if err:
+        return None, err, 400
+    custom = load_agents_custom()
+    agents, base_ids, custom_ids, disabled = _merged_agents()
+    if agent["id"] in base_ids or agent["id"] in custom_ids or agent["id"] in disabled:
+        return None, "Agent ID「%s」已存在（或已停用），请换一个 ID 或直接启用原 Agent" % agent["id"], 409
+    custom["agents"].append(agent)
+    save_agents_custom(custom)
+    reload_agents("添加自定义 Agent " + agent["name"])
+    return agent, "", 200
+
+
+def remove_custom_agent(aid):
+    """删除自定义 Agent（内置不可删，只能停用）；调用方持有 LOCK。"""
+    custom = load_agents_custom()
+    if aid not in {a["id"] for a in custom["agents"]}:
+        return None, "只能删除自定义添加的 Agent；内置 Agent 请用停用", 400
+    busy = _agent_in_flight(aid)
+    if busy:
+        return None, "该 Agent 正在处理 %s，请等任务结束后再删除" % busy, 409
+    agents, base_ids, custom_ids, disabled = _merged_agents()
+    if len(agents) - 1 < 2:
+        return None, "至少保留 2 位启用中的 Agent，才能维持环形互审", 400
+    custom["agents"] = [a for a in custom["agents"] if a["id"] != aid]
+    custom["disabled"] = [x for x in custom["disabled"] if x != aid]
+    save_agents_custom(custom)
+    AGENT_RUNTIME.pop(aid, None)
+    for k in [k for k in _CAP_CACHE if k[1] == aid]:
+        _CAP_CACHE.pop(k, None)
+    reload_agents("删除 Agent " + aid)
+    return {"id": aid}, "", 200
+
+
+def toggle_agent(aid, enabled):
+    """停用 / 启用 Agent（调用方持有 LOCK）；停用状态写入本机 custom 文件。"""
+    custom = load_agents_custom()
+    agents, base_ids, custom_ids, disabled = _merged_agents()
+    if aid not in (base_ids | custom_ids | disabled):
+        return None, "未知的 Agent：%s" % _clean_label(aid, 30), 404
+    if enabled:
+        if aid not in disabled:
+            return None, "该 Agent 已是启用状态", 400
+        if aid not in base_ids and aid not in custom_ids:
+            custom["disabled"] = [x for x in custom["disabled"] if x != aid]
+            save_agents_custom(custom)
+            reload_agents("清理失效停用标记 " + aid)
+            return None, "该 Agent 的定义已不存在，已清理停用标记", 400
+        custom["disabled"] = [x for x in custom["disabled"] if x != aid]
+    else:
+        if aid not in {a["id"] for a in agents}:
+            return None, "该 Agent 本来就未启用", 400
+        if len(agents) - 1 < 2:
+            return None, "至少保留 2 位启用中的 Agent，才能维持环形互审", 400
+        busy = _agent_in_flight(aid)
+        if busy:
+            return None, "该 Agent 正在处理 %s，请等任务结束后再停用" % busy, 409
+        if aid not in custom["disabled"]:
+            custom["disabled"].append(aid)
+    save_agents_custom(custom)
+    reload_agents(("启用 Agent " if enabled else "停用 Agent ") + aid)
+    return {"id": aid, "enabled": bool(enabled)}, "", 200
 
 
 def _track(index, item, include):
@@ -1055,7 +1583,7 @@ def cli_readiness():
         pre = a.get("cmd_prefix", [])
         targets = pre[:2] if a["id"] == "codebuddy" and len(pre) >= 2 else pre[:1]
         agents.append({"id": a["id"], "name": a["name"],
-                       "exe_ok": bool(pre) and all(Path(x).exists() for x in targets),
+                       "exe_ok": bool(pre) and all(Path(x).exists() or bool(shutil.which(x)) for x in targets),
                        "exe": pre[0] if pre else ""})
     steps = [
         {"key": "reg_allowed", "done": bool(st.get("reg_allowed")),
@@ -4842,6 +5370,8 @@ class Handler(BaseHTTPRequestHandler):
                     "ready": ready, "ready_note": agent_ready_note(a["id"], ready=ready),
                     "skills": len(agent_skills(a["id"])), "mcp": list(agent_mcp(a["id"])),
                     "api_hint": a.get("api_hint", ""), "free_tier": bool(a.get("free_tier")),
+                    "origin": "builtin" if a["id"] in BASE_AGENT_IDS else "custom",
+                    "has_cli": bool(a.get("cmd_prefix")), "cmd": (a.get("cmd_prefix") or [""])[0],
                     "quota": {k: v for k, v in (local.get(a["id"]) or {}).items()
                               if isinstance(v, str) and k.startswith("quota_") and k != "quota_checked_at"},
                 }
@@ -4856,7 +5386,12 @@ class Handler(BaseHTTPRequestHandler):
                 "model": env.get("WORKBENCH_API_MODEL", "deepseek-chat"),
                 "key_tail": ("****" + env["WORKBENCH_API_KEY"][-4:]) if len(env.get("WORKBENCH_API_KEY", "")) >= 4 else "",
                 "agents": agents_info,
+                "discover": discover_agents(),
             })
+        elif path == "/api/agents/discover":
+            q = parse_qs(urlparse(self.path).query)
+            force = q.get("refresh", ["0"])[0] in ("1", "true")
+            self._send(200, discover_agents(force=force))
         elif path == "/api/cli/status":
             self._send(200, cli_readiness())
         elif path == "/api/state":
@@ -5040,6 +5575,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/setup":
             scope = str(body.get("scope", "global"))
             aid = str(body.get("agent_id", ""))
+            if scope in ("add_agent", "remove_agent", "toggle_agent"):
+                res, err, code = None, "", 400
+                with LOCK:
+                    if scope == "add_agent":
+                        if body.get("preset_id") and not body.get("id"):
+                            res, err, code = add_preset_agent(str(body.get("preset_id") or ""))
+                        else:
+                            res, err, code = add_custom_agent(body)
+                    elif scope == "remove_agent":
+                        res, err, code = remove_custom_agent(aid)
+                    else:
+                        res, err, code = toggle_agent(aid, bool(body.get("enabled")))
+                if err:
+                    return self._send(code, {"error": err})
+                return self._send(200, {"ok": True, "agent": res, "discover": discover_agents()})
             if scope in ("agent", "quota", "clear_agent") and aid not in AGENT_MAP:
                 return self._send(400, {"error": "未知的 Agent"})
             if scope == "quota":

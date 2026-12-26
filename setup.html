@@ -102,8 +102,21 @@ summary{font-weight:500}
 code{color:#aecfff;white-space:normal}
 .cswhy,.cspath{font-size:12px}
 .clistep.done .cswhy{display:none}
-@media(max-width:900px){.settings{grid-template-columns:minmax(0,1fr);gap:0}.side,.primarySettings{display:contents}.personal{order:1}.verify{order:2}#cliCard{order:3}.advanced{order:4}.defaults .row,.advanced .row{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}}
+@media(max-width:900px){.settings{grid-template-columns:minmax(0,1fr);gap:0}.side,.primarySettings{display:contents}.personal{order:1}#agentPool{order:2}.verify{order:3}#cliCard{order:4}.advanced{order:5}.defaults .row,.advanced .row{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}}
 @media(max-width:620px){.card{padding:13px}.defaults .row,.advanced .row,.aform .row{grid-template-columns:minmax(0,1fr);gap:0}.ameta,.reason,.lineinfo{margin-left:0}.agent .top{gap:6px}.acts{margin-left:0}.acts:has(:only-child){margin-left:auto}.agent,.clistep{padding:10px}.agent .sm{padding:4px 8px}.getkey{font-size:11px}.wrap header a{padding:4px 0}}
+.dlist{margin-top:4px}
+.drow{display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px solid var(--line);flex-wrap:wrap}
+.drow:first-child{border-top:0}
+.drow .aname{font-size:13px}
+.dpath{color:var(--muted);font-size:11.5px;flex:1 1 180px;min-width:0;word-break:break-all}
+.dacts{margin-left:auto;display:flex;gap:6px}
+.dnote{color:var(--muted);font-size:11.5px;flex-basis:100%}
+.miss{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.miss button{padding:3px 8px;font-size:11.5px}
+.aform2{display:block;margin-top:10px}
+#addAgentForm label{margin-top:8px}
+#agentPool .spacer{flex:1}
+#discBadge{font-weight:400}
 </style>
 </head>
 <body>
@@ -202,6 +215,57 @@ code{color:#aecfff;white-space:normal}
   <div class="msg" role="status" id="doubaoMsg"></div>
 </section>
 
+<section class="card" id="agentPool">
+  <h2>添加 Agent <span class="badge" id="discBadge"></span>
+    <span class="spacer"></span>
+    <button type="button" class="sm" id="btnScan">重新探测</button>
+  </h2>
+  <p class="sub">扫描本机 PATH 与常见安装目录；发现的 CLI 可一键加入派单与互审。探测只读文件名，不执行任何程序。</p>
+  <div class="dlist" id="discList"></div>
+  <details id="discMissWrap">
+    <summary id="discMissSum">未检测到的 CLI</summary>
+    <p class="sub">本机未找到时可手动指定可执行文件路径。</p>
+    <div class="miss" id="discMiss"></div>
+  </details>
+  <details id="customAgentWrap">
+    <summary>自定义 Agent（任意 CLI）</summary>
+    <form class="aform2" id="addAgentForm">
+      <div class="row">
+        <div><label for="nName">名称 *</label><input id="nName" maxlength="30" placeholder="如 My CLI" required></div>
+        <div><label for="nId">ID *</label><input id="nId" maxlength="24" placeholder="小写字母开头，如 mycli" required></div>
+      </div>
+      <div class="row">
+        <div><label for="nBadge">徽章（≤4 字）</label><input id="nBadge" maxlength="4" placeholder="自动取名称前两字"></div>
+        <div><label for="nColor">颜色</label><input id="nColor" maxlength="7" placeholder="#38bdf8"></div>
+      </div>
+      <label for="nCmd">启动命令（可执行文件或命令名）*</label>
+      <input id="nCmd" maxlength="500" placeholder='"C:\Program Files\My CLI\cli.exe" 或 claude' required>
+      <div class="row">
+        <div><label for="nArgs">启动参数（空格分隔）</label><input id="nArgs" maxlength="1500" placeholder="-p --output-format text"></div>
+        <div><label for="nVia">提示词注入方式</label>
+          <select id="nVia"><option value="arg">arg · 追加为最后一个参数</option><option value="stdin_arg">stdin_arg · 经标准输入</option></select>
+        </div>
+      </div>
+      <div class="row">
+        <div><label for="nStdin">stdin 占位参数</label><input id="nStdin" maxlength="30" value="-"></div>
+        <div><label for="nOut">输出文件参数（可选，如 -o）</label><input id="nOut" maxlength="30"></div>
+      </div>
+      <div class="row">
+        <div><label for="nCwd">工作目录（留空用 workspace）</label><input id="nCwd" maxlength="260"></div>
+        <div><label for="nMcp">MCP 配置文件（可选）</label><input id="nMcp" maxlength="260" placeholder="~/.mycli/mcp.json"></div>
+      </div>
+      <label for="nSkills">技能目录（分号分隔，可选）</label>
+      <input id="nSkills" maxlength="800" placeholder="~/.mycli/skills; ~/.workbuddy/skills">
+      <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <button type="submit" class="primary sm" id="btnAddAgent">添加 Agent</button>
+        <span class="sub" id="addAgentHint">添加后立即进入 Agent 列表与互审环，无需重启服务。</span>
+      </div>
+      <div class="msg" role="status" id="agentMsg"></div>
+    </form>
+  </details>
+  <div class="msg" role="status" id="poolMsg"></div>
+</section>
+
 <section class="card" id="cliCard">
   <h2>CLI 直连</h2>
   <p class="sub">使用本机 CLI 的登录状态和工具。豆包不参与 CLI 派单。</p>
@@ -251,6 +315,7 @@ async function load(){
     $("preset").value = opt ? pv : "custom";
     $("customWrap").style.display = $("preset").value==="custom" ? "block" : "none";
     renderAgents();
+    renderDiscover();
     renderSwitches();
   }catch(e){ if (version === setupVersion) $("status").textContent = "服务未连接"; }
 }
@@ -267,9 +332,11 @@ function renderAgents(){
         <span class="acts">
           <button type="button" class="sm" data-act="toggle">设置</button>
           ${a.custom ? '<button type="button" class="sm" data-act="clear">恢复共用</button>' : ''}
+          <button type="button" class="sm" data-act="disable">停用</button>
+          ${a.origin === "custom" ? '<button type="button" class="sm" data-act="remove">删除</button>' : ''}
         </span>
       </div>
-      <div class="ameta"><b>${esc(a.model || "未选模型")}</b> · ${a.custom ? "单独配置" : "共用"} · Skill ${esc(a.skills || 0)} · MCP ${(a.mcp || []).length}</div>
+      <div class="ameta"><b>${esc(a.model || "未选模型")}</b> · ${a.custom ? "单独配置" : "共用"}${a.origin === "custom" ? " · 自定义" : ""} · Skill ${esc(a.skills || 0)} · MCP ${(a.mcp || []).length}</div>
       ${!a.ready && a.ready_note ? `<div class="reason">${esc(a.ready_note)}</div>` : ""}
       <details class="lineinfo"><summary>接口与工具</summary>
         <div class="sub">${esc(a.base || "未配置接口")} · Key ${a.has_key ? esc(a.key_tail || "已配置") : "未配置"}</div>
@@ -301,6 +368,134 @@ function renderAgents(){
     }
   }
 }
+function discRow(r){
+  let act = "";
+  if(r.state === "available") act = `<button type="button" class="primary sm" data-add="${esc(r.id)}">添加</button>`;
+  else if(r.state === "added") act = `<span class="badge ok">已添加</span>`;
+  else if(r.state === "disabled") act = `<span class="badge">已停用</span><button type="button" class="sm" data-enable="${esc(r.id)}">启用</button>`;
+  else if(r.state === "needs_args") act = `<span class="badge">需参数</span><button type="button" class="sm" data-custom="${esc(r.id)}">自定义</button>`;
+  const where = r.path ? esc(r.path) + (r.source && r.source !== "已配置" ? "（" + esc(r.source) + "）" : "") : "未找到可执行文件";
+  return `<div class="drow">
+    <span class="ab" style="background:${esc(r.color)}">${esc(r.badge)}</span>
+    <span class="aname">${esc(r.name)}</span>
+    <span class="dpath">${where}</span>
+    <span class="dacts">${act}</span>
+    ${r.state === "needs_args" ? `<div class="dnote">${esc(r.note || "该 CLI 暂无内置无头参数")}；点「自定义」补全启动参数后再添加。</div>` : ""}
+  </div>`;
+}
+function renderDiscover(){
+  const d = S.discover || {}, rows = d.presets || [], c = d.counts || {};
+  const badge = $("discBadge");
+  badge.textContent = "已添加 " + (c.added || 0) + " · 可添加 " + (c.available || 0) + " · 需参数 " + (c.needs_args || 0);
+  badge.className = "badge" + ((c.available || 0) ? " ok" : "");
+  const order = {available:0, needs_args:1, added:2, disabled:3};
+  const shown = rows.filter(r=>r.state !== "missing").sort((a,b)=>(order[a.state]??9)-(order[b.state]??9));
+  const offCustom = (d.custom_agents || []).filter(a=>a.disabled);
+  $("discList").innerHTML = shown.map(discRow).join("") + offCustom.map(a=>`<div class="drow">
+    <span class="ab" style="background:${esc(a.color)}">${esc(a.badge)}</span>
+    <span class="aname">${esc(a.name)}</span>
+    <span class="dpath">${esc(a.cmd || "自定义")}</span>
+    <span class="dacts"><span class="badge">已停用</span><button type="button" class="sm" data-enable="${esc(a.id)}">启用</button></span>
+  </div>`).join("") || `<div class="sub">未发现可添加的 CLI；可在下方「自定义 Agent」里手动填写命令。</div>`;
+  const miss = rows.filter(r=>r.state === "missing");
+  $("discMissWrap").style.display = miss.length ? "" : "none";
+  $("discMissSum").textContent = "未检测到的 CLI（" + miss.length + "）· 可手动指定路径";
+  $("discMiss").innerHTML = miss.map(r=>`<button type="button" class="sm" data-miss="${esc(r.id)}" title="${esc((r.detect || []).join(" / "))}">${esc(r.name)}</button>`).join("");
+}
+function qArg(p){ return /\s/.test(p) ? '"' + p + '"' : p; }
+function fillAgentForm(r, manual){
+  $("nName").value = r.name || "";
+  $("nId").value = r.id || "";
+  $("nBadge").value = r.badge || "";
+  $("nColor").value = r.color || "";
+  $("nCmd").value = manual ? ((r.detect || [""])[0] || "") : qArg(r.path || "");
+  $("nArgs").value = manual ? "" : (r.cmd_prefix || []).slice(1).join(" ");
+  $("nVia").value = r.prompt_via === "stdin_arg" ? "stdin_arg" : "arg";
+  $("nStdin").value = r.stdin_flag || "-";
+  $("nOut").value = ""; $("nCwd").value = ""; $("nMcp").value = ""; $("nSkills").value = "";
+  $("addAgentHint").textContent = manual
+    ? "把命令改成该 CLI 的完整路径（如 C:\\\\Tools\\\\xxx.exe）或确认命令名，并补全启动参数。"
+    : "已按预设填入，确认或补全启动参数后点「添加 Agent」，立即生效。";
+  $("agentMsg").textContent = ""; $("agentMsg").className = "msg";
+  $("customAgentWrap").open = true;
+  $("customAgentWrap").scrollIntoView({behavior:"smooth", block:"nearest"});
+  (manual ? $("nCmd") : $("nArgs")).focus();
+}
+function presetOf(id){
+  return ((S.discover || {}).presets || []).find(r=>r.id === id);
+}
+async function afterAgentChange(r, okMsg){
+  if(r.discover) S.discover = r.discover;
+  if(r.ok){ show($("poolMsg"), okMsg, true); await load(); }
+  else show($("poolMsg"), r.error || "操作失败", false);
+  return !!r.ok;
+}
+$("btnScan").addEventListener("click", async ()=>{
+  const b = $("btnScan");
+  b.disabled = true; b.textContent = "探测中…";
+  try{
+    const d = await api("/api/agents/discover?refresh=1");
+    if(d && d.presets){ S.discover = d; renderDiscover(); }
+    const c = (d && d.counts) || {};
+    show($("poolMsg"), "探测完成：可添加 " + (c.available || 0) + " 个，已添加 " + (c.added || 0) + " 个", true);
+  }catch(err){ show($("poolMsg"), "探测失败：" + err, false); }
+  b.disabled = false; b.textContent = "重新探测";
+});
+$("discList").addEventListener("click", async e=>{
+  const b = e.target.closest("button");
+  if(!b) return;
+  if(b.dataset.add){
+    const r0 = presetOf(b.dataset.add) || {};
+    if(!confirm("把「" + (r0.name || b.dataset.add) + "」加入派单与互审？")) return;
+    b.disabled = true;
+    const r = await api("/api/setup", {scope:"add_agent", preset_id:b.dataset.add});
+    if(!r.ok) b.disabled = false;
+    await afterAgentChange(r, "已添加「" + ((r.agent && r.agent.name) || r0.name || b.dataset.add) + "」，立即生效");
+    return;
+  }
+  if(b.dataset.enable){
+    b.disabled = true;
+    const r = await api("/api/setup", {scope:"toggle_agent", agent_id:b.dataset.enable, enabled:true});
+    if(!r.ok) b.disabled = false;
+    await afterAgentChange(r, "已重新启用「" + b.dataset.enable + "」");
+    return;
+  }
+  if(b.dataset.custom){
+    const r0 = presetOf(b.dataset.custom);
+    if(r0) fillAgentForm(r0, false);
+    return;
+  }
+});
+$("discMiss").addEventListener("click", e=>{
+  const b = e.target.closest("button[data-miss]");
+  if(!b) return;
+  const r0 = presetOf(b.dataset.miss);
+  if(r0) fillAgentForm(r0, true);
+});
+$("addAgentForm").addEventListener("submit", async e=>{
+  e.preventDefault();
+  const btn = $("btnAddAgent"), name = $("nName").value.trim();
+  const body = {scope:"add_agent", name, id:$("nId").value.trim(),
+    badge:$("nBadge").value.trim(), color:$("nColor").value.trim(),
+    cmd:$("nCmd").value.trim(), args:$("nArgs").value.trim(),
+    prompt_via:$("nVia").value, stdin_flag:$("nStdin").value.trim(),
+    out_flag:$("nOut").value.trim(), cwd:$("nCwd").value.trim(),
+    mcp_config:$("nMcp").value.trim(), skill_dirs:$("nSkills").value.trim()};
+  if(!body.cmd){ show($("agentMsg"), "请填写启动命令", false); $("nCmd").focus(); return; }
+  btn.disabled = true; btn.textContent = "添加中…";
+  try{
+    const r = await api("/api/setup", body);
+    if(r.ok){
+      if(r.discover) S.discover = r.discover;
+      e.target.reset(); $("nStdin").value = "-";
+      $("customAgentWrap").open = false;
+      show($("agentMsg"), "", true);
+      show($("poolMsg"), "已添加「" + ((r.agent && r.agent.name) || name) + "」，可在上方 Agent 列表里配置或停用", true);
+      await load();
+    } else show($("agentMsg"), r.error || "添加失败", false);
+  }catch(err){ show($("agentMsg"), "添加失败：" + err, false); }
+  btn.disabled = false; btn.textContent = "添加 Agent";
+});
 function renderSwitches(){
   const sw = S.switches || {};
   const items = [["quota_aware","额度感知派单"],["worktree_enabled","任务级 worktree 隔离"],["race_enabled","同题竞速双跑"]];
@@ -335,6 +530,20 @@ $("agentList").addEventListener("click", async e=>{
   if(act === "toggle"){ form.classList.toggle("open"); return; }
   if(act === "cancel"){ form.classList.remove("open"); return; }
   const m = card.querySelector(".msg");
+  if(act === "disable" || act === "remove"){
+    const label = act === "disable" ? "停用" : "删除";
+    const nm = card.querySelector(".aname") ? card.querySelector(".aname").textContent : id;
+    const tip = act === "remove" ? "自定义定义会从本机移除。" : "停用后不参与派单与互审，可随时重新启用。";
+    if(!confirm("确认" + label + " Agent「" + nm + "」？" + tip)) return;
+    btn.disabled = true;
+    const r = act === "disable"
+      ? await api("/api/setup", {scope:"toggle_agent", agent_id:id, enabled:false})
+      : await api("/api/setup", {scope:"remove_agent", agent_id:id});
+    btn.disabled = false;
+    if(r.ok){ show($("poolMsg"), "已" + label + "「" + nm + "」", true); await load(); }
+    else { form.classList.add("open"); show(m, r.error || (label + "失败"), false); }
+    return;
+  }
   if(act === "clear"){
     btn.disabled = true;
     const r = await api("/api/setup", {scope:"clear_agent",agent_id:id});
