@@ -17,10 +17,12 @@
 import argparse
 import base64
 import ipaddress
+import hashlib
 import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -107,6 +109,15 @@ MCP_TIMEOUT = int(CFG.get("mcp_timeout_sec", 25))
 MCP_TOOL_CACHE_TTL = int(CFG.get("mcp_tool_cache_ttl_sec", 300))
 MCP_TOOL_CACHE = {}
 CAP_AUTO_DECIDE = bool(CFG.get("agent_auto_decide", True))
+# 群里 @ 点名派单：点名唯一且就绪的 Agent 时直接建任务并指派，不再只记成插话。
+AT_DISPATCH_ENABLED = bool(CFG.get("at_dispatch_enabled", True))
+AT_DEDUP_SEC = int(CFG.get("at_dispatch_dedup_sec", 60))
+_AT_MEMO = {}
+_AT_MEMO_LOCK = threading.Lock()
+# 外部渲染 / 3D 产物登记：复制进 output/ 后与文本成果走同一套路径锁和看板链接。
+BINARY_ARTIFACT_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".pdf",
+                       ".blend", ".stl", ".obj", ".glb", ".gltf", ".mp4"}
+REGISTER_MAX = int(CFG.get("register_artifact_max_mb", 32)) * 1024 * 1024
 SKILL_MAX = int(CFG.get("skill_read_max_chars", 8000))
 CAP_CACHE_TTL = int(CFG.get("cap_cache_ttl_sec", 60))
 _CAP_CACHE = {}
@@ -329,8 +340,10 @@ def emit_chat(rec):
         who = ("@" + nm(ex)) if ex else "@全体"
         bid = d.get("brief_id")
         planner = ((BRIEFS.get(bid) or {}).get("last_planner") or (BRIEFS.get(bid) or {}).get("planner")) if bid else None
-        who_by = "拆解官派发" if bid else "先生派发"
-        post_chat(planner or "scheduler", "dispatch", tid, f"{who_by}《{title}》→ {who}", [ex] if ex else [], role="派单")
+        at_call = d.get("source") == "chat_at"
+        who_by = "拆解官派发" if bid else ("先生 @点名派单" if at_call else "先生派发")
+        post_chat(planner or "scheduler", "dispatch", tid, f"{who_by}《{title}》→ {who}",
+                  [ex] if ex else [], role="点名派单" if at_call else "派单")
     elif ev == "STATE_CHANGED" and d.get("status") == "ASSIGNED":
         if "race_slots" in d:
             return                          # 竞速槽由 race_assign 单独播报，避免重复且不带错的审核人
@@ -378,6 +391,10 @@ def emit_chat(rec):
     elif ev == "STATE_CHANGED" and d.get("status") == "BLOCKED":
         post_chat(t.get("executor") or "scheduler", "gate", tid,
                   f"《{title}》人工闸门：{d.get('error', '')}｜@先生 放行或取消。", [], role="闸门")
+    elif ev == "ARTIFACT_REGISTERED":
+        post_chat(t.get("executor") or "scheduler", "pass", tid,
+                  "外部产物已登记进成果区：%s（%d 字节）" % (d.get("path", ""), d.get("size", 0)),
+                  [], role="成果")
     elif ev == "HUMAN_DECISION":
         post_chat("human", "note", tid, f"人工决策：{d.get('status')}（{d.get('note', '')}）", [], role="决策")
     elif ev == "HUMAN_NOTE":
@@ -499,6 +516,7 @@ def apply_event(rec):
             "reviewer": None,
             "output": "",
             "artifact": "",
+            "artifacts": [],
             "review": None,
             "error": "",
             "notes": [],
@@ -565,6 +583,11 @@ def apply_event(rec):
     elif ev == "HUMAN_DECISION":
         t["status"] = d["status"]
         t["review"] = dict(t.get("review") or {}, human_note=d.get("note", ""))
+    elif ev == "ARTIFACT_REGISTERED":
+        arts = list(t.get("artifacts") or [])
+        arts.append({"path": d.get("path", ""), "size": d.get("size", 0),
+                     "source": d.get("source", "")})
+        t["artifacts"] = arts[-20:]
     elif ev == "HUMAN_NOTE":
         t.setdefault("notes", []).append(d.get("text", ""))
     recompute_busy()
@@ -1436,9 +1459,10 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, u)
 
 
-def _artifact_path(rel, must_exist=False):
+def _artifact_path(rel, must_exist=False, binary=False):
     """把相对路径锁死在 output/ 或 shared/ 内，返回 (Path|None, err)。
-    shared/ 是全 Agent 共享资料区，output/ 是任务交付区，两者都走同一套读写工具。"""
+    shared/ 是全 Agent 共享资料区，output/ 是任务交付区，两者都走同一套读写工具。
+    binary=True 时允许登记类二进制后缀；写入工具一律不给，避免用文本冒充图片。"""
     rel = str(rel or "").strip().replace("\\", "/")
     parts = rel.split("/")
     if (not rel or rel.startswith("/") or ".." in parts or ":" in rel
@@ -1457,7 +1481,8 @@ def _artifact_path(rel, must_exist=False):
         p.relative_to(root)
     except ValueError:
         return None, "路径越界"
-    if p.suffix.lower() not in ARTIFACT_EXT:
+    allowed = (ARTIFACT_EXT | BINARY_ARTIFACT_EXT) if binary else ARTIFACT_EXT
+    if p.suffix.lower() not in allowed:
         return None, "不支持的后缀：" + p.suffix
     if must_exist and not p.is_file():
         return None, "文件不存在：" + rel
@@ -1990,6 +2015,47 @@ def tool_write_artifact(args):
     return True, "%s：%s（%d 字节）" % (zone, label, p.stat().st_size)
 
 
+def tool_register_artifact(args):
+    """把本机已生成的图片 / 3D / 视频等二进制产物登记进成果区：复制副本，绝不动原文件。
+    只信本机真实存在的文件，校验后缀与大小；目标路径仍由 _artifact_path 锁在 output/ 内。"""
+    raw = str(args.get("path") or "").strip()
+    if not raw:
+        return False, "path 为空（给渲染产物的绝对路径，或工作台根目录下的相对路径）"
+    src = Path(raw).expanduser()
+    if not src.is_absolute():
+        src = BASE / src
+    try:
+        src = src.resolve()
+    except Exception:
+        return False, "路径无法解析"
+    if not src.is_file():
+        return False, "文件不存在或不是普通文件：" + redact(str(src)[:160])
+    ext = src.suffix.lower()
+    if ext not in BINARY_ARTIFACT_EXT:
+        return False, "不支持登记的后缀 %s（可登记：%s）" % (ext, ", ".join(sorted(BINARY_ARTIFACT_EXT)))
+    size = src.stat().st_size
+    if size == 0:
+        return False, "文件为空"
+    if size > REGISTER_MAX:
+        return False, "文件 %d MB 超过 %d MB 上限" % (size // (1024 * 1024), REGISTER_MAX // (1024 * 1024))
+    tid = str(args.get("_tid") or "").strip() or "standalone"
+    t = TASKS.get(tid) or {}
+    folder = re.sub(r"[^A-Za-z0-9_-]", "", str(t.get("brief_id") or "standalone"))[:60] or "standalone"
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", src.name)[:80]
+    stem = "%s_R%d_%s" % (re.sub(r"[^A-Za-z0-9_-]", "", tid)[:40] or "render",
+                          int(t.get("round") or 1), safe)
+    base = stem[:-len(ext)] if stem.endswith(ext) else stem
+    dst = OUTPUT_ROOT.resolve() / folder / stem
+    n = 2
+    while dst.exists():
+        dst = OUTPUT_ROOT.resolve() / folder / ("%s_%d%s" % (base, n, ext))
+        n += 1
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    label = _artifact_label(dst)
+    return True, "成果已登记：%s（%d 字节，来源 %s）" % (label, size, redact(str(src)[:160]))
+
+
 def tool_read_artifact(args):
     p, e = _artifact_path(args.get("path"), must_exist=True)
     if e:
@@ -2004,7 +2070,7 @@ def tool_list_artifacts(args=None):
         if not root.exists():
             continue
         for p in sorted(root.rglob("*")):
-            if p.is_file() and p.suffix.lower() in ARTIFACT_EXT:
+            if p.is_file() and p.suffix.lower() in (ARTIFACT_EXT | BINARY_ARTIFACT_EXT):
                 rows.append("%s/%s · %dB" % (prefix, p.relative_to(root).as_posix(), p.stat().st_size))
     return True, "\n".join(sorted(rows)[:100]) or "（暂无文件）"
 
@@ -2330,6 +2396,7 @@ TOOL_FUNCS = {
     "web_fetch": tool_web_fetch,
     "web_search": tool_web_search,
     "write_artifact": tool_write_artifact,
+    "register_artifact": tool_register_artifact,
     "read_artifact": tool_read_artifact,
     "list_artifacts": tool_list_artifacts,
 }
@@ -2341,6 +2408,7 @@ TOOL_SPECS = [
     {"name": "web_fetch", "desc": "抓取公开网页或 API 的正文", "args": '{"url":"https://..."}'},
     {"name": "web_search", "desc": "联网检索（engine=github 按 Star 查仓库；默认 ddg 查网页）", "args": '{"query":"...","engine":"github"}'},
     {"name": "write_artifact", "desc": "写交付成果（output/ 前缀）或写共享资料（shared/ 前缀，全体 Agent 立即可读）", "args": '{"path":"shared/资料名.md","content":"全文"}'},
+    {"name": "register_artifact", "desc": "登记本机已生成的图片/3D/视频等产物（给文件绝对路径），复制副本进成果区并返回可点开的链接；原文件不动", "args": '{"path":"渲染产物的绝对路径"}'},
     {"name": "read_artifact", "desc": "读取已有成果或共享资料全文，支持 output/ 与 shared/ 前缀", "args": '{"path":"shared/资料名.md"}'},
     {"name": "list_artifacts", "desc": "列出全部成果与共享资料", "args": "{}"},
 ]
@@ -2363,6 +2431,8 @@ def tool_prompt():
               "路径规则：shared/ = 共享资料区（先生给的资料、可复用结论）；"
               "attachments/ = 先生提需求时附带的原始资料（只读，文本类用 read_artifact 传 attachments/... 读正文）；"
               "output/ 或不带前缀 = 本任务交付区。仅白名单后缀（.md/.html/.json/.csv/.svg/.txt/.yaml/.xml）。",
+              "用 Blender 等外部工具生成了图片/模型/视频时，用 register_artifact 登记产物路径，"
+              "工作台会复制进成果区并在看板给出链接；不要把二进制内容当文本写。",
               "附件纪律：【本需求附件与链接】列出先生随需求附上的文件与链接；链接用 web_fetch 打开取正文，"
               "图片/文档类只给路径与元信息，模型不能直读图像内容，不要假装看过。",
               "共享纪律：【团队共享上下文】里已直接给出共享资料正文，直接沿用即可，不要重复造已有资料；"
@@ -2411,8 +2481,8 @@ def execute_tool(name, args, tid=None, executor_id=None):
     """唯一工具执行入口：去重缓存 + 联网节流 + 结构化日志 + 群聊署名播报。"""
     t0 = time.perf_counter()
     args = args if isinstance(args, dict) else {}
-    if name in CAP_TOOLS:
-        args = dict(args, _agent=executor_id or "")   # 能力清单按 Agent 隔离，绝不串用别人的 skill/MCP
+    if name in CAP_TOOLS or name == "register_artifact":
+        args = dict(args, _agent=executor_id or "", _tid=tid or "")   # 能力清单按 Agent 隔离，绝不串用别人的 skill/MCP
     key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
     readonly = name in ("web_fetch", "web_search", "read_artifact", "list_artifacts",
                         "list_capabilities", "read_skill")
@@ -2483,6 +2553,14 @@ def execute_tool(name, args, tid=None, executor_id=None):
             log_shared(who, label, size)
             post_chat(who, "shared", tid or "GLOBAL",
                       "共享资料 %s（%d 字节）· 全体 Agent 可读" % (label, size), [], role="共享")
+    if ok and name == "register_artifact":
+        invalidate_lists()
+        m = re.search(r"成果已登记：(\S+)（(\d+) 字节", text)
+        if m and tid:
+            log_event("ARTIFACT_REGISTERED", tid, {
+                "path": m.group(1), "size": int(m.group(2)),
+                "source": Path(str(args.get("path", ""))).name[:120],
+            })
     return ok, text
 
 
@@ -2516,6 +2594,11 @@ ARTIFACT_CT = {
     ".csv": "text/csv; charset=utf-8", ".svg": "image/svg+xml",
     ".xml": "application/xml; charset=utf-8", ".yaml": "text/plain; charset=utf-8",
     ".yml": "text/plain; charset=utf-8", ".diff": "text/plain; charset=utf-8",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".pdf": "application/pdf", ".blend": "application/octet-stream",
+    ".stl": "application/octet-stream", ".obj": "application/octet-stream",
+    ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".mp4": "video/mp4",
 }
 
 # 需求附件：图片 / 文本 / PDF，单文件与单次数量都设上限
@@ -2537,7 +2620,8 @@ def _list_artifacts_uncached():
     for root, prefix in ((OUTPUT_ROOT.resolve(), "output"), (SHARED_ROOT.resolve(), "shared")):
         if not root.exists():
             continue
-        files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in ARTIFACT_EXT]
+        files = [p for p in root.rglob("*") if p.is_file()
+                 and p.suffix.lower() in (ARTIFACT_EXT | BINARY_ARTIFACT_EXT)]
         for p in sorted(files, key=lambda x: x.stat().st_mtime, reverse=True):
             rel = p.relative_to(root).as_posix()
             parts = rel.split("/")
@@ -3182,6 +3266,43 @@ def chat_confirm(text):
     return {"cancel": cancel, "acted": acted}
 
 
+def at_dispatch_task(text, aid):
+    """群里 @ 点名派单：只认唯一且就绪的 Agent；同一句 60 秒内不重复，同题在途不重复。
+    返回给先生的即时反馈；闸门回复优先，豆包桌面桥接不走这里。"""
+    clean = text
+    for a in CFG["agents"]:
+        for tag in ("@" + a["id"], "@" + a["name"]):
+            clean = re.sub(re.escape(tag), "", clean, flags=re.I)
+    clean = clean.strip(" ：:，,、\n\t")
+    if len(clean) < 4:
+        return None
+    title = re.split(r"[。；;\n]", clean, 1)[0].strip()[:60] or clean[:60]
+    sig = hashlib.sha256(clean.lower().encode("utf-8")).hexdigest()[:16]
+    nowts = time.time()
+    with _AT_MEMO_LOCK:
+        for k in [k for k, v in _AT_MEMO.items() if nowts - v > AT_DEDUP_SEC]:
+            _AT_MEMO.pop(k, None)
+        if len(_AT_MEMO) > 200:
+            for k in sorted(_AT_MEMO, key=lambda k: _AT_MEMO[k])[:len(_AT_MEMO) - 200]:
+                _AT_MEMO.pop(k, None)
+        if sig in _AT_MEMO:
+            return None
+        _AT_MEMO[sig] = nowts
+    with LOCK:
+        for x in TASKS.values():
+            if x["status"] not in ("DONE", "CANCELLED") and x.get("title") == title:
+                return {"duplicate": True, "task_id": x["id"], "assignee": AGENT_MAP[aid]["name"]}
+        tid = "T-" + datetime.now().strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4].upper()
+        log_event("TASK_CREATED", tid, {
+            "title": title,
+            "description": clean[:2000] + "\n\n（来源：先生在群聊 @点名；处理方式由你自主决定，"
+                           "需要调用自己安装的 skill / MCP 工具时直接调用；"
+                           "若用 Blender 等外部工具生成了图片/模型，用 register_artifact 登记产物。）",
+            "assignee": aid, "source": "chat_at",
+        })
+    return {"task_id": tid, "assignee": AGENT_MAP[aid]["name"], "duplicate": False}
+
+
 def do_decompose(bid):
     b = BRIEFS.get(bid)
     if not b:
@@ -3732,6 +3853,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ring": RING, "busy": BUSY,
                     "runtime": runtime_snapshot(), "quota_aware": QUOTA_AWARE,
                     "worktree_enabled": WORKTREE_ENABLED, "race_enabled": RACE_ENABLED,
+                    "at_dispatch_enabled": AT_DISPATCH_ENABLED,
                     "agents": [dict(id=a["id"], name=a["name"], badge=a["badge"], color=a["color"],
                                     model=effective_api_config(a["id"])["model"],
                                     custom=effective_api_config(a["id"])["custom"],
@@ -3799,7 +3921,7 @@ class Handler(BaseHTTPRequestHandler):
                              "context_agent": aid, "context_chars": len(ctx), "context": ctx})
         elif path.startswith("/artifacts/"):
             rel = unquote(path[len("/artifacts/"):])
-            p, e = _artifact_path(rel, must_exist=True)
+            p, e = _artifact_path(rel, must_exist=True, binary=True)
             if e:
                 self._send(404, {"error": e})
                 return
@@ -4182,8 +4304,13 @@ class Handler(BaseHTTPRequestHandler):
                 confirmation = chat_confirm(text)
                 if confirmation:
                     PAUSED = False
+                dispatch = None
+                if (AT_DISPATCH_ENABLED and not confirmation and len(mentions) == 1
+                        and mentions[0] != "doubao" and agent_ready(mentions[0])):
+                    dispatch = at_dispatch_task(text, mentions[0])
                 self._send(200, {"ok": True, "task_id": tid, "mentions": mentions,
-                                 "confirmation": confirmation, "desktop": desktop})
+                                 "confirmation": confirmation, "desktop": desktop,
+                                 "dispatch": dispatch})
             elif path == "/api/control":
                 action = body.get("action")
                 if action == "resume":

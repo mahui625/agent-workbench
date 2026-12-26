@@ -430,6 +430,7 @@ function card(t) {
       <div class="pre"><b>要求</b> ${esc(cut(t.description || t.title, 800))}</div>
       <div class="pre"><b>产出</b> ${esc(cut(t.output || "（尚未产出）", 1600))}</div>
       ${t.artifact ? `<div class="pre"><b>成果</b> <a href="/artifacts/${encodeURI(t.artifact)}" target="_blank" style="color:var(--blue)">${esc(t.artifact)}</a></div>` : ""}
+      ${(t.artifacts || []).length ? `<div class="pre"><b>登记产物</b> ${t.artifacts.map(a => `<a href="/artifacts/${encodeURI(a.path)}" target="_blank" style="color:var(--blue)">${esc(a.path)}</a>`).join(" ｜ ")}</div>` : ""}
       ${t.branch ? `<div class="pre"><b>worktree</b> ${esc(t.branch)} ｜ <b>diff</b> ${esc(short(t.diff_stat || "无改动", 240))}</div>` : ""}
       ${t.race_slots && t.race_slots.length ? `<div class="pre"><b>竞速双槽</b> ${esc(t.race_slots.map(s => `${s.slot}:${agentName(s.executor)}(${s.status})${s.branch ? " " + s.branch : ""}`).join(" ｜ "))}${t.race_winner ? " ｜ 胜者 " + esc(t.race_winner) : ""}</div>` : ""}
       ${raceLoserLink(t.id)}
@@ -686,6 +687,11 @@ document.getElementById("chatForm").addEventListener("submit", async e => {
   if (r.desktop && r.desktop.bridged) {
     document.getElementById("dbMsg").textContent = r.desktop.sent
       ? "已发到豆包桌面版，等它回答" : "已复制给豆包，去桌面版粘贴；回答点复制后自动回群聊";
+  }
+  if (r.dispatch) {
+    document.getElementById("dbMsg").textContent = r.dispatch.duplicate
+      ? "同题任务已在途：" + r.dispatch.task_id
+      : "已点名派单 → " + r.dispatch.assignee + "（" + r.dispatch.task_id + "）";
   }
   refresh();
 });
