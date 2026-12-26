@@ -157,6 +157,26 @@ summary{cursor:pointer;color:var(--blue);font-weight:600}
     </ol>
   </details>
 </div>
+
+<div class="card">
+  <h2><span class="step">6</span> 高级开关（默认全关）</h2>
+  <p class="sub">额度感知派单 / 任务级 worktree 隔离 / 同题竞速，三项都默认关闭；确认稳定后在 <code>config.json</code> 把对应开关改为 <code>true</code> 并重启工作台即生效，关掉时行为与原来完全一致。</p>
+  <div id="switches" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px"></div>
+  <div class="tip">额度感知开启后可给支持查额度的线路配置查询方式：低频轮询（≥<span id="pollSec">10</span> 分钟一次、结果缓存），查不到的线路不显示假数字、不参与排序惩罚；限流 429 被动感知无需任何配置。</div>
+  <div class="row" style="margin-top:12px">
+    <div><label>给哪个 Agent 配</label><select id="qAgent"></select></div>
+    <div><label>额度查询地址（留空即关闭该线路查询）</label><input id="qUrl" placeholder="https://.../quota"></div>
+  </div>
+  <div class="row">
+    <div><label>剩余比例取值路径（返回 0~1，如 data.ratio）</label><input id="qRatio" placeholder="data.remaining_ratio"></div>
+    <div><label>或：剩余量路径 / 总量路径（相除）</label><input id="qRem" placeholder="data.remaining"><input id="qTotal" placeholder="data.total" style="margin-top:6px"></div>
+  </div>
+  <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <button type="button" id="btnQuota">保存额度查询配置</button>
+    <span id="qNow" class="sub"></span>
+  </div>
+  <div class="msg" id="qMsg"></div>
+</div>
 </div>
 
 <script>
@@ -177,6 +197,7 @@ async function load(){
     $("preset").value = opt ? pv : "custom";
     $("customWrap").style.display = $("preset").value==="custom" ? "block" : "none";
     renderAgents();
+    renderSwitches();
     loadCli();
   }catch(e){ $("status").textContent = "服务未连接"; }
 }
@@ -222,6 +243,33 @@ function renderAgents(){
     }
   }
 }
+function renderSwitches(){
+  const sw = S.switches || {};
+  const items = [["quota_aware","额度感知派单"],["worktree_enabled","任务级 worktree 隔离"],["race_enabled","同题竞速双跑"]];
+  $("switches").innerHTML = items.map(([k,n])=>`<span class="badge ${sw[k] ? "ok" : ""}">${esc(n)}：${sw[k] ? "开" : "关"}</span>`).join("");
+  $("pollSec").textContent = Math.round((S.quota_poll_sec || 600) / 60);
+  const sel = $("qAgent"), cur = sel.value;
+  sel.innerHTML = Object.entries(S.agents || {}).map(([id,a])=>`<option value="${esc(id)}">${esc(a.name)}</option>`).join("");
+  if(cur) sel.value = cur;
+  fillQuota();
+}
+function fillQuota(){
+  const a = (S.agents || {})[$("qAgent").value] || {}, q = a.quota || {};
+  $("qUrl").value = q.quota_url || "";
+  $("qRatio").value = q.quota_ratio_path || "";
+  $("qRem").value = q.quota_remaining_path || "";
+  $("qTotal").value = q.quota_total_path || "";
+  $("qNow").textContent = q.quota_url ? "当前：" + q.quota_url : "当前：未配置（只用被动限流感知）";
+}
+$("qAgent").addEventListener("change", fillQuota);
+$("btnQuota").addEventListener("click", async ()=>{
+  const body = {scope:"quota", agent_id:$("qAgent").value,
+    quota_url:$("qUrl").value.trim(), quota_ratio_path:$("qRatio").value.trim(),
+    quota_remaining_path:$("qRem").value.trim(), quota_total_path:$("qTotal").value.trim()};
+  const r = await fetch("/api/setup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(x=>x.json());
+  if(r.ok){ show($("qMsg"), "已保存；下次低频轮询生效", true); await load(); }
+  else show($("qMsg"), r.error || "保存失败", false);
+});
 $("agentList").addEventListener("click", async e=>{
   const btn = e.target.closest("button[data-act]");
   if(!btn) return;

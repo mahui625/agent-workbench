@@ -126,6 +126,29 @@ CTX_CACHE_TTL = float(CFG.get("context_cache_ttl_sec", 3.0))
 _CTX_CACHE = {}
 _CTX_LOCK = threading.Lock()
 _LAST_WEB_TS = [0.0]
+# 任务级 git worktree 隔离（借鉴 Orca）：开关默认关，关掉时行为与现在完全一致。
+WORKTREE_ENABLED = bool(CFG.get("worktree_enabled", False))
+WORKTREE_ROOT = (BASE / str(CFG.get("worktree_root", "worktrees"))).resolve()
+WORKTREE_BASE_REF = str(CFG.get("worktree_base_ref", "HEAD"))
+WORKTREE_KEEP = bool(CFG.get("worktree_keep_on_done", True))
+WORKTREE_TIMEOUT = 30
+# 同题竞速（借鉴 Orca）：重要任务双跑比选，依赖 worktree 隔离与 ≥3 就绪 Agent。
+RACE_ENABLED = bool(CFG.get("race_enabled", False))
+RACE_MAX_PARALLEL = max(2, int(CFG.get("race_max_parallel", 2)))
+# 额度感知派单（借鉴 Orca）：运行时状态不进账本，重启清零；全部由 quota_aware 开关控制。
+QUOTA_AWARE = bool(CFG.get("quota_aware", False))
+QUOTA_LOW = float(CFG.get("quota_low_threshold", 0.15))
+RATE_COOLDOWN = max(10, int(CFG.get("rate_limit_cooldown_sec", 300)))
+QUOTA_POLL_SEC = max(600, int(CFG.get("quota_poll_sec", 600)))
+AGENT_RUNTIME = {aid: {"cooldown_until": 0.0, "last_429_at": 0.0,
+                       "quota_remaining_ratio": None, "quota_checked_at": 0.0}
+                 for aid in AGENT_MAP}
+RUNTIME_LOCK = threading.RLock()
+_RUNTIME_NOTICE = {}
+_NEXT_QUOTA_SCAN = [0.0]
+RATE_LIMIT_RE = re.compile(
+    r"(rate.?limit|429|too many requests|quota.?exceed|限流|额度.{0,4}(用尽|不足|耗尽)|请求过于频繁|retry.after)",
+    re.I)
 _PRIVATE_HOST = re.compile(
     r"^(localhost|127\.|0\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\]|::1)", re.I)
 
@@ -194,15 +217,26 @@ def tail_jsonl(path, limit, match=None):
     return rows
 
 
+def _runtime_sig():
+    """额度/冷却变化时让看板增量轮询失效（倒计时按 5s 粒度，避免每次都全量刷新）。"""
+    if not QUOTA_AWARE:
+        return "0"
+    snap = runtime_snapshot()
+    return "%d-%s" % (sum(min(d["cooldown_left"], 99999) // 5 for d in snap.values()),
+                      ",".join(str(round(d["quota_ratio"] * 1000)) if d["quota_ratio"] is not None else "-1"
+                               for d in snap.values()))
+
+
 def state_stamp():
-    """看板增量轮询版本号：覆盖事件、群聊、AI 日志、开关与桌面桥接状态。"""
+    """看板增量轮询版本号：覆盖事件、群聊、AI 日志、开关、桌面桥接与额度状态。"""
     try:
         d = DD.status()
         db = (int(bool(d.get("waiting"))) << 1) | int(bool(d.get("window_found")))
     except Exception:
         db = 0
-    return "%d.%d.%d.%d.%d.%d.%d" % (EVENT_SEQ, MSG_SEQ, LOG_SEQ,
-                                       int(bool(AUTO_CLOSE)), int(bool(PAUSED)), int(bool(LIVE)), db)
+    return "%d.%d.%d.%d.%d.%d.%d.%s" % (EVENT_SEQ, MSG_SEQ, LOG_SEQ,
+                                          int(bool(AUTO_CLOSE)), int(bool(PAUSED)), int(bool(LIVE)),
+                                          db, _runtime_sig())
 
 
 def now():
@@ -539,8 +573,16 @@ def pick_executor(task):
     if task.get("assignee"):
         aid = task["assignee"]
         if aid not in ids:
+            if QUOTA_AWARE and cooling(aid):
+                runtime_notice("spec-cool-" + aid,
+                               "任务指定 @%s，但它限流冷却中（%ds 后恢复，预计 %s）：尊重指定，不静默改派。" % (
+                                   AGENT_MAP[aid]["name"], cooldown_left(aid),
+                                   datetime.fromtimestamp(time.time() + cooldown_left(aid)).strftime("%H:%M:%S")),
+                               task.get("id"))
             return None
         return aid if BUSY[aid] is None else None
+    if QUOTA_AWARE and any(runtime_of(a)["quota_remaining_ratio"] is not None or cooling(a) for a in ids):
+        ids = sorted(ids, key=_exec_rank)     # 有真实额度/冷却数据才排序；全无数据时保持原轮询
     start = (EVENT_SEQ + sum(1 for t in TASKS.values() if t["status"] == "DONE")) % len(ids)
     for i in range(len(ids)):
         aid = ids[(start + i) % len(ids)]
@@ -846,6 +888,166 @@ def effective_api_config(agent_id):
     }
 
 
+# ---------- 额度感知派单：限流冷却 + 低频额度查询 + 派单排序 ----------
+
+def runtime_of(aid):
+    with RUNTIME_LOCK:
+        return AGENT_RUNTIME.setdefault(aid, {
+            "cooldown_until": 0.0, "last_429_at": 0.0,
+            "quota_remaining_ratio": None, "quota_checked_at": 0.0})
+
+
+def cooling(aid, ts=None):
+    if not QUOTA_AWARE:
+        return False
+    return runtime_of(aid)["cooldown_until"] > (time.time() if ts is None else ts)
+
+
+def cooldown_left(aid):
+    return max(0, int(runtime_of(aid)["cooldown_until"] - time.time()))
+
+
+def runtime_notice(key, text, tid="GLOBAL", seconds=60):
+    """群聊播报节流：冷却/降级提示每 60 秒最多一次，不刷屏。"""
+    ts = time.time()
+    with RUNTIME_LOCK:
+        if ts - _RUNTIME_NOTICE.get(key, 0) < seconds:
+            return False
+        _RUNTIME_NOTICE[key] = ts
+    post_chat("scheduler", "gate", tid or "GLOBAL", text, [], role="额度")
+    return True
+
+
+def note_rate_limit(aid, retry_after=None, source="api", tid=None):
+    """429 / CLI 限流关键词触发：记冷却、写 AI 日志、群聊明示。零额外接口调用。"""
+    if not QUOTA_AWARE or aid not in AGENT_MAP:
+        return
+    sec = RATE_COOLDOWN
+    if retry_after:
+        try:
+            sec = max(10, min(int(float(str(retry_after).strip())), 3600))
+        except (TypeError, ValueError):
+            sec = RATE_COOLDOWN
+    ts = time.time()
+    with RUNTIME_LOCK:
+        rt = runtime_of(aid)
+        was = rt["cooldown_until"] > ts
+        rt["cooldown_until"] = ts + sec
+        rt["last_429_at"] = ts
+    ai_log("WARN", "RATE_LIMIT", tid, agent=aid, result="COOLDOWN",
+           summary="%s 触发限流，冷却 %ds" % (AGENT_MAP[aid]["name"], sec),
+           context={"source": source, "cooldown_sec": sec, "retry_after": retry_after})
+    if not was:
+        runtime_notice("cool-" + aid,
+                       "@%s 触发限流，暂停派单 %ds（预计 %s 恢复）；任务自动改派其他 Agent。" % (
+                           AGENT_MAP[aid]["name"], sec,
+                           datetime.fromtimestamp(ts + sec).strftime("%H:%M:%S")), tid)
+
+
+def _json_path(obj, path):
+    cur = obj
+    for seg in str(path or "").split("."):
+        if isinstance(cur, dict):
+            cur = cur.get(seg)
+        elif isinstance(cur, list) and seg.isdigit() and int(seg) < len(cur):
+            cur = cur[int(seg)]
+        else:
+            return None
+        if cur is None:
+            return None
+    return cur
+
+
+def quota_probe(aid):
+    """可选主动查额度：仅 setup 里为该 Agent 配了 quota_url 才启用，≥10 分钟一次。
+
+    agents.local.json 支持 quota_url + quota_ratio_path（直接返回 0~1），
+    或 quota_remaining_path + quota_total_path（相除）；查不到就保持 None，不误判。
+    """
+    if not QUOTA_AWARE or aid not in AGENT_MAP:
+        return None
+    ov = load_agents_local().get(aid) or {}
+    if not isinstance(ov, dict) or not str(ov.get("quota_url") or "").strip():
+        return None
+    rt = runtime_of(aid)
+    with RUNTIME_LOCK:
+        if time.time() - (rt["quota_checked_at"] or 0) < QUOTA_POLL_SEC:
+            return rt["quota_remaining_ratio"]
+        rt["quota_checked_at"] = time.time()     # 先占位，避免一轮 tick 并发重复探测
+    u, e = _safe_url(ov["quota_url"])
+    if e:
+        ai_log("WARN", "QUOTA_CHECK", agent=aid, result="BLOCKED", summary=e)
+        return None
+    cfg = effective_api_config(aid)
+    req = Request(u, headers={"Authorization": "Bearer " + cfg["key"]}, method="GET")
+    try:
+        opener = urllib.request.build_opener(_SafeRedirect)
+        with opener.open(req, timeout=8) as f:
+            obj = json.loads(f.read(16384).decode("utf-8", "replace"))
+        ratio = _json_path(obj, ov.get("quota_ratio_path"))
+        if ratio is None and ov.get("quota_remaining_path"):
+            rem = _json_path(obj, ov["quota_remaining_path"])
+            tot = _json_path(obj, ov.get("quota_total_path"))
+            ratio = float(rem) / float(tot) if rem is not None and tot else None
+        ratio = max(0.0, min(1.0, float(ratio))) if ratio is not None else None
+    except Exception as ex:
+        ai_log("WARN", "QUOTA_CHECK", agent=aid, result="UNAVAILABLE",
+               summary=redact(str(ex)[:180]), context={"host": urlparse(u).netloc})
+        return None
+    with RUNTIME_LOCK:
+        rt["quota_remaining_ratio"] = ratio
+    ai_log("INFO", "QUOTA_CHECK", agent=aid, result="OK" if ratio is not None else "NO_DATA",
+           summary="额度剩余 %s" % ("%.0f%%" % (ratio * 100) if ratio is not None else "无数据"),
+           context={"host": urlparse(u).netloc, "ratio": ratio})
+    return ratio
+
+
+def runtime_snapshot():
+    """给看板 / setup / 拆解官的只读快照：无数据不造假数字。"""
+    ts = time.time()
+    out = {}
+    for aid in AGENT_MAP:
+        rt = runtime_of(aid)
+        out[aid] = {
+            "cooldown_left": max(0, int(rt["cooldown_until"] - ts)) if QUOTA_AWARE else 0,
+            "cooling": cooling(aid, ts),
+            "quota_ratio": rt["quota_remaining_ratio"] if QUOTA_AWARE else None,
+            "quota_low": (isinstance(rt["quota_remaining_ratio"], (int, float))
+                          and rt["quota_remaining_ratio"] < QUOTA_LOW) if QUOTA_AWARE else False,
+            "last_429_at": rt["last_429_at"] if QUOTA_AWARE else 0,
+        }
+    return out
+
+
+def agent_status_line():
+    """拆解官提示行：各 Agent 就绪 / 冷却 / 额度低。"""
+    if not QUOTA_AWARE:
+        return ""
+    snap = runtime_snapshot()
+    parts = []
+    for aid in AGENT_MAP:
+        d = snap[aid]
+        st = "冷却中 %ds" % d["cooldown_left"] if d["cooling"] else (
+            "额度低 %.0f%%" % (d["quota_ratio"] * 100) if d["quota_low"] else
+            ("额度 %.0f%%" % (d["quota_ratio"] * 100) if d["quota_ratio"] is not None else "已就绪"))
+        parts.append("%s:%s" % (aid, st))
+    return "【Agent 当前状态】" + "；".join(parts) + "；请优先把任务分派给已就绪、额度充足者。\n"
+
+
+def _exec_rank(aid):
+    """派单排序键：冷却 > 额度低 > 近期 429 > 剩余比例高者优先。
+
+    ratio 为 None（查不到额度）取 0，既不因未知被惩罚，也不凭空获得比已知高额度者更优的位置。
+    """
+    if not QUOTA_AWARE:
+        return (0, 0, 0.0, aid)
+    rt = runtime_of(aid)
+    r = rt["quota_remaining_ratio"]
+    pen = 2 if cooling(aid) else (1 if (isinstance(r, (int, float)) and r < QUOTA_LOW) else 0)
+    recent = 1 if (rt["last_429_at"] and time.time() - rt["last_429_at"] < 3600) else 0
+    return (pen, recent, -(r if isinstance(r, (int, float)) else 0.0), aid)
+
+
 def agent_ready(aid):
     """该 Agent 在当前通道是否真能干活；未就绪者不参与派单 / 互审 / 拆解。"""
     a = AGENT_MAP.get(aid)
@@ -872,6 +1074,14 @@ def ready_ids():
     if not r and not LIVE:
         # DRY-RUN 演示无需真实凭据，降级为全员，保证拆解/派单/互审仍能跑通
         return [a["id"] for a in CFG["agents"]]
+    if QUOTA_AWARE and r:
+        free = [a for a in r if not cooling(a)]
+        if free:
+            return free
+        # 全冷却不排除、不丢任务、不死等，只明示一次
+        runtime_notice("all-cooling",
+                       "全部就绪 Agent 处于限流冷却中（最长 %ds）：不丢任务，照常派单并等待自动恢复。" %
+                       max(cooldown_left(a) for a in r))
     return r
 
 
@@ -984,6 +1194,8 @@ def call_openai_api_messages(agent, messages):
     except urllib.error.HTTPError as e:
         detail = redact(e.read().decode("utf-8", "replace")[:400])
         dur = int((time.perf_counter() - t0) * 1000)
+        if e.code == 429:
+            note_rate_limit(agent["id"], e.headers.get("Retry-After"), "api")
         ai_log("ERROR", "API_CALL", agent=agent["id"], result=f"HTTP_{e.code}",
                summary=detail, duration_ms=dur,
                context={"host": host, "model": cfg["model"], "http_status": e.code, "key_present": True})
@@ -1032,6 +1244,8 @@ def run_agent(agent, prompt, cwd, out_file=None):
     else:
         kwargs["stdin"] = subprocess.DEVNULL
     p = subprocess.run(cmd, **kwargs)
+    if p.returncode != 0 and RATE_LIMIT_RE.search(p.stderr or ""):
+        note_rate_limit(agent["id"], source="cli")
     text = ""
     if out_file and Path(out_file).exists():
         text = Path(out_file).read_text(encoding="utf-8", errors="replace").strip()
@@ -2353,8 +2567,9 @@ def plan_prompt(text, answer="", bid=""):
     return (
         f"你是 {len(pool)} Agent 工作台的调度官，负责把先生的需求拆成可执行的子任务，并分派给已就绪的 Agent。\n"
         f"可选执行者 ID（必须从中选，或留空由系统轮询）：{ids}。\n"
-        "互审规则：每个子任务完成后由环里的下一位 Agent 审核；一个 Agent 同时只能占一项任务，所以尽量把子任务均衡分给不同 Agent。\n\n"
-        f"【先生提出的需求】{text[:4000]}\n"
+        "互审规则：每个子任务完成后由环里的下一位 Agent 审核；一个 Agent 同时只能占一项任务，所以尽量把子任务均衡分给不同 Agent。\n"
+        + agent_status_line() + "\n"
+        + f"【先生提出的需求】{text[:4000]}\n"
         + brief_assets_block(bid) + "\n"
         + (f"【先生此前答复】{answer[:2000]}\n" if answer else "")
         + shared_context_block() + "\n"
@@ -2786,6 +3001,19 @@ def tick():
                 spec = run_action(act)
             if spec:
                 spawn(spec[0], *spec[1])
+        # 额度查询低频扫描（≥10 分钟一次/线路，由 quota_probe 自身节流）
+        if QUOTA_AWARE and time.time() - _NEXT_QUOTA_SCAN[0] >= 30:
+            _NEXT_QUOTA_SCAN[0] = time.time()
+            try:
+                local = load_agents_local()
+                for aid in AGENT_MAP:
+                    ov = local.get(aid) or {}
+                    if isinstance(ov, dict) and ov.get("quota_url"):
+                        rt = runtime_of(aid)
+                        if time.time() - (rt["quota_checked_at"] or 0) >= QUOTA_POLL_SEC:
+                            spawn(quota_probe, aid)
+            except Exception:
+                pass
         time.sleep(POLL)
 
 
@@ -2857,9 +3085,14 @@ class Handler(BaseHTTPRequestHandler):
                     "custom": c["custom"], "custom_keys": c["custom_keys"],
                     "ready": agent_ready(a["id"]), "ready_note": agent_ready_note(a["id"]),
                     "api_hint": a.get("api_hint", ""), "free_tier": bool(a.get("free_tier")),
+                    "quota": {k: v for k, v in (load_agents_local().get(a["id"]) or {}).items()
+                              if isinstance(v, str) and k.startswith("quota_") and k != "quota_checked_at"},
                 }
             self._send(200, {
                 "backend": CFG.get("backend", "cli"),
+                "switches": {"quota_aware": QUOTA_AWARE, "worktree_enabled": WORKTREE_ENABLED,
+                             "race_enabled": RACE_ENABLED},
+                "quota_poll_sec": QUOTA_POLL_SEC, "rate_limit_cooldown_sec": RATE_COOLDOWN,
                 "configured": bool(env.get("WORKBENCH_API_KEY")),
                 "base": env.get("WORKBENCH_API_BASE", "https://api.deepseek.com/v1"),
                 "model": env.get("WORKBENCH_API_MODEL", "deepseek-chat"),
@@ -2883,6 +3116,8 @@ class Handler(BaseHTTPRequestHandler):
                     "backend": CFG.get("backend", "cli"),
                     "configured": bool(load_local_env().get("WORKBENCH_API_KEY")),
                     "ring": RING, "busy": BUSY,
+                    "runtime": runtime_snapshot(), "quota_aware": QUOTA_AWARE,
+                    "worktree_enabled": WORKTREE_ENABLED, "race_enabled": RACE_ENABLED,
                     "agents": [dict(id=a["id"], name=a["name"], badge=a["badge"], color=a["color"],
                                     model=effective_api_config(a["id"])["model"],
                                     custom=effective_api_config(a["id"])["custom"],
@@ -3042,6 +3277,39 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/setup":
             scope = str(body.get("scope", "global"))
+            if scope == "quota":
+                aid = str(body.get("agent_id", ""))
+                if aid not in AGENT_MAP:
+                    self._send(400, {"error": "未知的 Agent"})
+                    return
+                data = load_agents_local()
+                ov = data.get(aid) or {}
+                if not isinstance(ov, dict):
+                    ov = {}
+                for k in ("quota_url", "quota_ratio_path", "quota_remaining_path", "quota_total_path"):
+                    if k not in body:
+                        continue
+                    v = str(body.get(k) or "").strip()[:300]
+                    if v:
+                        ov[k] = v
+                    else:
+                        ov.pop(k, None)
+                if ov.get("quota_url"):
+                    _, e = _safe_url(ov["quota_url"])
+                    if e:
+                        self._send(400, {"error": "额度查询地址不合法：" + e})
+                        return
+                data[aid] = ov
+                save_agents_local(data)
+                with RUNTIME_LOCK:
+                    rt = runtime_of(aid)
+                    rt["quota_checked_at"] = 0.0
+                    rt["quota_remaining_ratio"] = None
+                ai_log("INFO", "QUOTA_CONFIG", agent=aid, result="OK",
+                       summary="额度查询配置已更新", context={"has_url": bool(ov.get("quota_url"))})
+                self._send(200, {"ok": True, "agent_id": aid, "quota": {
+                    k: v for k, v in ov.items() if k.startswith("quota_")}})
+                return
             if scope == "clear_agent":
                 aid = str(body.get("agent_id", ""))
                 if aid not in AGENT_MAP:

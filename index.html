@@ -327,6 +327,13 @@ async function api(path, body) {
   return r.json();
 }
 
+function quotaNote(id) {
+  if (!state.quota_aware) return "";
+  const d = (state.runtime || {})[id] || {};
+  if (d.cooling) return ' · <b style="color:var(--amber, #fbbf24)">限流冷却 ' + esc(d.cooldown_left) + 's</b>';
+  return d.quota_ratio != null ? ' · 额度 ' + Math.round(d.quota_ratio * 100) + '%' + (d.quota_low ? "（低）" : "") : "";
+}
+
 function renderAgents() {
   const el = document.getElementById("agents");
   el.innerHTML = state.agents.map(a => {
@@ -340,7 +347,7 @@ function renderAgents() {
     else if (t) { st = "执行中 · " + t.id; cls = "ast busy"; }
     return `<div class="acard" style="--c:${esc(a.color)}">
       <div class="atop"><span class="ab">${esc(a.badge)}</span><span class="aname">${esc(a.name)}</span><span class="${cls}">${esc(st)}</span></div>
-      <div class="adesc">${esc(cur ? (b ? b.text : (t ? t.title : cur)) : "空闲")}${state.backend === "api" ? ' · <b>' + esc(a.model) + '</b>' : ''}${a.skills || a.mcp ? ' · skill ' + esc(a.skills || 0) + ' / MCP ' + esc(a.mcp || 0) : ''}</div>
+      <div class="adesc">${esc(cur ? (b ? b.text : (t ? t.title : cur)) : "空闲")}${state.backend === "api" ? ' · <b>' + esc(a.model) + '</b>' : ''}${a.skills || a.mcp ? ' · skill ' + esc(a.skills || 0) + ' / MCP ' + esc(a.mcp || 0) : ''}${quotaNote(a.id)}</div>
     </div>`;
   }).join("");
 }
