@@ -142,6 +142,7 @@ summary{cursor:pointer;color:var(--blue);font-weight:600}
   <p class="sub">切到 CLI 后端后不再走共用 API，<code>run_agent</code> 直接拉起带 CLI 命令的软件本体，各自原生 skill / MCP 由自己的 CLI 加载；豆包没有 CLI 命令，此通道下自动不参与。前两步属于先生的账号与安全中心，工作台只做引导与状态记录。</p>
   <div id="cliSteps"></div>
   <div class="tip" id="cliNote"></div>
+  <div class="tip">📁 仓库版 <code>config.json</code> 的 <code>cmd_prefix</code> 是 <code>&lt;PATH_TO_...&gt;</code> 占位符（脱敏发布），clone 下来 API 通道开箱可用；要用 CLI 通道需把各 Agent 的本机命令路径与 <code>cwd</code> 改成自己的实际路径。本机运行版已填好，不受影响。</div>
   <div class="msg" id="cliMsg"></div>
   <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">
     <button type="button" id="btnLogin">拉起登录终端</button>

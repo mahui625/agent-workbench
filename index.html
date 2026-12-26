@@ -525,7 +525,11 @@ function render() {
 }
 
 async function refresh() {
-  try { state = await api("/api/state"); render(); } catch (e) { console.warn(e); }
+  try {
+    const since = state && state.stamp ? "?since=" + encodeURIComponent(state.stamp) : "";
+    const d = await api("/api/state" + since);
+    if (!d.unchanged) { state = d; render(); }
+  } catch (e) { console.warn(e); }
 }
 
 let briefFiles = [], briefLinks = [];
@@ -736,7 +740,7 @@ document.getElementById("btnCopyLogs").addEventListener("click", async () => {
   try{ await navigator.clipboard.writeText(txt); alert("已复制 " + logRows.length + " 条 JSONL 日志，可直接粘贴给 AI 分析"); }
   catch(e){ alert("复制失败，请用「下载完整日志」"); }
 });
-setInterval(refresh, 1200);
+setInterval(refresh, 2500);
 
 document.getElementById("autoClose").addEventListener("change", e =>
   api("/api/browser/auto_close", {enabled: e.target.checked}).then(refresh));
