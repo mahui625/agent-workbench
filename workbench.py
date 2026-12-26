@@ -23,6 +23,8 @@ from functools import lru_cache
 from stat import S_ISREG
 import base64
 import ipaddress
+import http.client
+import copy
 import hashlib
 import json
 import os
@@ -304,6 +306,8 @@ def desktop_reply(text, tid):
 
 
 def _recent(items, count):
+    if count <= 0:
+        return []
     with (DISK_LOCK if items is MESSAGES else LOCK):
         return list(islice(reversed(items), count))[::-1]
 
@@ -478,6 +482,8 @@ def apply_event(rec):
         _track(_RUNNING, t, t["status"] in ("ASSIGNED", "REVIEWING"))
         if bid and bid != t.get("brief_id"):
             _CHILDREN[bid].pop(tid, None)
+            if not _CHILDREN[bid]:
+                del _CHILDREN[bid]
         if t.get("brief_id"):
             _CHILDREN[t["brief_id"]][tid] = t
     else:
@@ -654,8 +660,11 @@ def replay():
             log_brief("BRIEF_DECOMPOSING", b["id"], {"planner": None, "reason": "服务重启，重新分配拆解 Agent"})
             log_brief("BRIEF_STATUS", b["id"], {"status": "QUEUED_BRIEF", "reason": "服务重启，等待重新拆解"})
     # 重启时把中断中的任务回退到可继续状态，避免僵死
-    for t in _RUNNING.values():
-        if t["status"] == "ASSIGNED":
+    for t in list(_RUNNING.values()):
+        if t["status"] == "ASSIGNED" and t.get("race") and t.get("race_slots") and all(
+                slot.get("status") == "DONE" for slot in t["race_slots"]):
+            recover.append((t["id"], "REVIEW_WAIT", None))
+        elif t["status"] == "ASSIGNED":
             recover.append((t["id"], "QUEUED", t.get("executor")))
         elif t["status"] == "REVIEWING":
             recover.append((t["id"], "REVIEW_WAIT", t.get("executor")))
@@ -663,7 +672,7 @@ def replay():
         d = {"status": status, "executor": executor,
              "reviewer": None, "gen": "", "error": "服务重启，自动回退后继续"}
         t = TASKS.get(tid) or {}
-        if status == "QUEUED" and t.get("race_slots"):
+        if status == "QUEUED" and t.get("race") and t.get("race_slots"):
             # 竞速双槽从账本恢复：运行中的槽退回待派，避免重启后 BUSY 锁僵死
             slots = [dict(s) for s in t["race_slots"]]
             for s in slots:
@@ -679,7 +688,7 @@ def replay():
             if t.get("kind") != "code" or t["status"] in ("DONE", "CANCELLED"):
                 continue
             wts = ([s.get("worktree") for s in (t.get("race_slots") or [])]
-                   if t.get("race_slots") else [t.get("worktree")])
+                   if t.get("race") and t.get("race_slots") else [t.get("worktree")])
             if any(w and not Path(w).is_dir() for w in wts):
                 log_event("STATE_CHANGED", t["id"], {
                     "status": "BLOCKED", "gen": "",
@@ -713,13 +722,13 @@ def _skill_score(skill, query, keys):
 
 def capability_matches(task):
     """明确点名的服务或技能必须匹配；描述词仅用于排序，不作为工具可用性证明。"""
-    if not (CAP_AUTO_DECIDE and TOOLS_ENABLED):
-        return {}, set()
     query = (task["title"] + " " + (task.get("description") or "")[:4000]).casefold()
     query = query.split("（来源：先生在群聊", 1)[0]
     keys, matches = _terms(query), {}
     required = {("MCP " if kind == "mcp" else "Skill ") + name
                 for kind, name in re.findall(r"(?<![a-z0-9_])(mcp|skill)\s*[:：]\s*([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)", query)}
+    if not TOOLS_ENABLED or (not CAP_AUTO_DECIDE and not required):
+        return {}, required
     for aid in AGENT_MAP:
         servers = {n.casefold() for n in agent_mcp(aid)}
         skills = agent_skills(aid)
@@ -728,13 +737,8 @@ def capability_matches(task):
         ranked = [(_skill_score(s, query, keys), s["name"]) for s in skills]
         score, name = max(ranked, default=(0, ""))
         tags = {"MCP " + n for n in hits}
-        if "mcp" in keys:
-            required.update(tags)
-        for points, skill in ranked:
-            if points >= 100:
-                tags.add("Skill " + skill.casefold())
-                if "skill" in keys or "-" in skill:
-                    required.add("Skill " + skill.casefold())
+        tags.update("Skill " + skill.casefold() for _, skill in ranked
+                    if "Skill " + skill.casefold() in required)
         if score >= 4:
             tags.add("Skill " + name.casefold())
         matches[aid] = (200 * len(hits) + (score if score >= 4 else 0), tags)
@@ -749,14 +753,12 @@ def dispatch_choices(task, ids, reserved):
             return [], "指定执行者尚未就绪或冷却中"
         if reserved.get(assigned) is not None:
             return [], "等待指定执行者空闲"
-        if task.get("status") == "REWORK_QUEUED":
-            return [(assigned, "原执行者返工")], ""
         if re.search(r"(?:mcp|skill)\s*[:：]", task["title"] + " " + (task.get("description") or ""), re.I):
             matches, required = capability_matches(task)
             missing = required - matches.get(assigned, (0, set()))[1]
             if missing:
                 return [], "指定执行者缺少 " + "、".join(sorted(missing))
-        return [(assigned, "手动指定")], ""
+        return [(assigned, "原执行者返工" if task.get("status") == "REWORK_QUEUED" else "手动指定")], ""
     if not ids:
         return [], "暂无就绪的 Agent"
     if all(reserved.get(a) is not None for a in ids):
@@ -1192,7 +1194,7 @@ def quota_probe(aid):
     cfg = effective_api_config(aid)
     req = Request(u, headers={"Authorization": "Bearer " + cfg["key"]}, method="GET")
     try:
-        opener = urllib.request.build_opener(_SafeRedirect)
+        opener = _public_opener()
         with opener.open(req, timeout=8) as f:
             obj = json.loads(f.read(16384).decode("utf-8", "replace"))
         ratio = _json_path(obj, ov.get("quota_ratio_path"))
@@ -1474,25 +1476,35 @@ def _public_ip_ok(host):
         return False, "域名无法解析"
     if not infos:
         return False, "域名无解析结果"
-    for info in infos:
-        try:
-            ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
-        except ValueError:
-            continue
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or
-                ip.is_reserved or ip.is_multicast or ip.is_unspecified):
-            return False, "解析到内网/保留地址 %s" % ip
+    if not all(_public_address(info[4][0]) for info in infos):
+        return False, "仅允许公网单播地址"
     return True, ""
 
 
+def _public_address(value):
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_link_local)
+
+
 def _safe_url(url):
-    u = urlparse(str(url or "").strip())
+    raw = str(url or "").strip()
+    if "\\" in raw or any(c.isspace() or ord(c) < 32 for c in raw):
+        return None, "地址格式错误"
+    try:
+        u = urlparse(raw)
+        if u.port == 0:
+            return None, "端口错误"
+    except ValueError:
+        return None, "地址格式错误"
     if u.scheme not in ("http", "https") or not u.hostname:
         return None, "仅支持 http/https 公开地址"
     h = u.hostname.lower()
     if _PRIVATE_HOST.match(h) or h.endswith((".local", ".internal", ".localdomain")):
         return None, "禁止访问内网/本机地址"
-    if u.username or u.password:
+    if u.username is not None or u.password is not None:
         return None, "地址不得含凭据"
     ok, why = _public_ip_ok(h)
     if not ok:
@@ -1500,13 +1512,64 @@ def _safe_url(url):
     return u.geturl(), ""
 
 
+def _public_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """按实际连接时的解析结果校验，连接数字地址，TLS 仍使用原主机名。"""
+    host, port = address
+    targets = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not targets or not all(_public_address(item[4][0]) for item in targets):
+        raise OSError("仅支持公网连接")
+    for index, item in enumerate(targets):
+        try:
+            return socket.create_connection((item[4][0], port), timeout, source_address)
+        except OSError:
+            if index == len(targets) - 1:
+                raise
+
+
+class _PublicHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def _open(self, req, factory):
+        def connect(*args, **kwargs):
+            conn = factory(*args, **kwargs)
+            conn._create_connection = _public_connection
+            return conn
+        return self.do_open(connect, req)
+
+    def http_open(self, req):
+        return self._open(req, http.client.HTTPConnection)
+
+    def https_open(self, req):
+        return self._open(req, http.client.HTTPSConnection)
+
+
+def _public_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _PublicHandler(), _SafeRedirect())
+
+
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
     """每一跳重定向都重新做主机名 + 解析 IP 校验，防止 302 跳进内网。"""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.has_header("Authorization"):
+            raise urllib.error.HTTPError(newurl, code, "带授权信息的请求不跟随重定向", headers, fp)
         u, e = _safe_url(newurl)
         if e:
             raise urllib.error.HTTPError(newurl, code, "重定向被拦截：" + e, headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, u)
+
+
+def _zone_path(root, inner):
+    """只接受指定目录内的普通相对路径，统一处理平台路径错误。"""
+    try:
+        parts = inner.split("/")
+        if any(not part or part.startswith(".") or part.endswith((" ", ".")) or
+               ":" in part or "\x00" in part or getattr(os.path, "isreserved", lambda _: False)(part)
+               for part in parts):
+            return None
+        root = root.resolve()
+        p = (root / inner).resolve()
+        p.relative_to(root)
+        return p
+    except (ValueError, RuntimeError, OSError):
+        return None
 
 
 def _artifact_path(rel, must_exist=False, binary=False):
@@ -1515,22 +1578,11 @@ def _artifact_path(rel, must_exist=False, binary=False):
     binary=True 时允许登记类二进制后缀；写入工具一律不给，避免用文本冒充图片。"""
     rel = str(rel or "").strip().replace("\\", "/")
     parts = rel.split("/")
-    if (not rel or rel.startswith("/") or ".." in parts or ":" in rel
-            or any(not p or p.startswith(".") for p in parts)):
-        return None, "路径必须是 output/ 或 shared/ 下的相对路径"
-    if parts[0] in ("shared", "output", "attachments"):
-        root = {"shared": SHARED_ROOT, "output": OUTPUT_ROOT,
-                "attachments": ATTACH_ROOT}[parts[0]].resolve()
-        inner = "/".join(parts[1:])
-    else:
-        root, inner = OUTPUT_ROOT.resolve(), rel   # 不带前缀，兼容原有 output/ 写法
-    if not inner:
-        return None, "缺少文件名"
-    p = (root / inner).resolve()
-    try:
-        p.relative_to(root)
-    except ValueError:
-        return None, "路径越界"
+    roots = {"shared": SHARED_ROOT, "output": OUTPUT_ROOT, "attachments": ATTACH_ROOT}
+    root, inner = (roots[parts[0]], "/".join(parts[1:])) if parts[0] in roots else (OUTPUT_ROOT, rel)
+    p = _zone_path(root, inner)
+    if p is None:
+        return None, "成果路径不合法"
     allowed = (ARTIFACT_EXT | BINARY_ARTIFACT_EXT) if binary else ARTIFACT_EXT
     if p.suffix.lower() not in allowed:
         return None, "不支持的后缀：" + p.suffix
@@ -1630,7 +1682,7 @@ def worktree_assign_fields(t, suffix=""):
     if old and not Path(old).is_dir():
         return {}, "worktree 目录已不存在（%s），不静默重建，需人工处理" % old
     if not git_repo():
-        return {}, "当前目录不是 git 仓库，code 任务降级为普通 output/ 流程"
+        return {}, "无法确认 Git 仓库，未启动需要 worktree 隔离的任务"
     ok, d, br, err = worktree_create(t["id"], suffix)
     if not ok:
         return {}, err
@@ -1640,14 +1692,21 @@ def worktree_assign_fields(t, suffix=""):
 def worktree_diff(wt):
     """只读收集：status --porcelain + diff --stat + 完整 diff（含新文件正文）。"""
     if not wt or not Path(wt).is_dir():
-        return "", ""
-    _, st, _ = _git(["-C", str(wt), "status", "--porcelain", "--untracked-files=all"])
-    _, ds, _ = _git(["-C", str(wt), "diff", "--stat"])
-    _, full, _ = _git(["-C", str(wt), "diff", "--no-color"])
+        raise ValueError("工作区目录不可用")
+    def read_git(*args):
+        rc, text, err = _git(["-C", str(wt), "-c", "core.quotePath=false", *args])
+        if rc:
+            raise ValueError("读取工作区失败：" + err[:200])
+        return text
+    st = read_git("status", "--porcelain", "--untracked-files=all")
+    ds = read_git("diff", "--stat", "HEAD")
+    full = read_git("diff", "--no-color", "HEAD")
     stat = ("[状态]\n" + st + "\n[diff --stat]\n" + ds).strip()
     for line in st.splitlines():
         if line.startswith("?? "):
-            p = Path(wt) / line[3:].strip().strip('"')
+            p = _zone_path(Path(wt), line[3:].strip().strip('"'))
+            if p is None:
+                continue
             try:
                 if p.is_file() and p.stat().st_size < 200000:
                     full += "\n--- 新文件 %s ---\n%s" % (
@@ -1708,10 +1767,14 @@ def worktree_commit(wt, tid):
     """人工合并前把 worktree 工作区改动提交到该分支；commit 不是 merge，仍由先生决定合并。"""
     if not wt or not Path(wt).is_dir():
         return False, "worktree 目录不存在"
-    _, st, _ = _git(["-C", str(wt), "status", "--porcelain"])
+    rc, st, err = _git(["-C", str(wt), "status", "--porcelain"])
+    if rc:
+        return False, err or "无法读取工作区状态"
     if not st:
         return False, "无新改动"
-    _git(["-C", str(wt), "add", "-A"])
+    rc, _, err = _git(["-C", str(wt), "add", "-A"])
+    if rc:
+        return False, err or "无法暂存工作区改动"
     rc, out, err = _git(["-C", str(wt), "-c", "user.name=agent-workbench",
                          "-c", "user.email=workbench@local", "commit", "-m",
                          "workbench: %s" % tid])
@@ -1735,6 +1798,8 @@ def worktree_clean(t, tid, branches, dirs, reason="人工清理"):
 
 def worktree_human_action(tid, action):
     """只能由先生在看板触发；绝不自动 merge、绝不强行解决冲突。"""
+    if not WORKTREE_ENABLED:
+        return {"error": "worktree 功能已关闭"}
     t = TASKS.get(tid)
     if not t:
         return {"error": "task not found"}
@@ -1748,7 +1813,27 @@ def worktree_human_action(tid, action):
     if not branches:
         return {"error": "该任务没有 worktree 分支"}
     if action == "merge":
-        committed, cmsg = worktree_commit(wt or (dirs[0] if dirs else ""), tid)
+        if not wt or not br or not Path(wt).is_dir():
+            return {"error": "缺少已选定的工作区与分支"}
+        try:
+            review_evidence(t, preview=False)
+        except (ValueError, OSError) as exc:
+            return {"error": str(exc)}
+        try:
+            _, current = worktree_diff(wt)
+            expected = clip_utf8(current, ARTIFACT_MAX - 64) or "（无 diff）"
+            suffix = t.get("race_winner", "").lower() if t.get("race") else ""
+            rel = "output/%s/%s.diff" % (t.get("brief_id") or "standalone", worktree_name(tid, suffix))
+            if not any(c["path"] == rel for c in t.get("checks", [])):
+                return {"error": "缺少本轮 diff 核验记录"}
+            saved, error = _artifact_path(rel, must_exist=True)
+            if error or saved.read_text(encoding="utf-8") != expected:
+                return {"error": "工作区 diff 已变化，需重新审核"}
+        except (ValueError, OSError) as exc:
+            return {"error": str(exc)}
+        committed, cmsg = worktree_commit(wt, tid)
+        if not committed and cmsg != "无新改动":
+            return {"error": "提交失败，未合并：" + cmsg}
         rc, out, err = _git(["merge", "--no-edit", br or branches[0]], BASE)
         if rc != 0:
             _git(["merge", "--abort"], BASE)
@@ -1846,16 +1931,9 @@ def _attach_name(name):
 def _attach_path(rel, must_exist=False):
     """把相对路径锁死在 attachments/ 内，返回 (Path|None, err)。"""
     rel = str(rel or "").strip().replace("\\", "/")
-    parts = rel.split("/")
-    if (not rel or rel.startswith("/") or ".." in parts or ":" in rel
-            or any(not p or p.startswith(".") for p in parts)):
+    p = _zone_path(ATTACH_ROOT, rel)
+    if p is None:
         return None, "附件路径不合法"
-    root = ATTACH_ROOT.resolve()
-    p = (root / rel).resolve()
-    try:
-        p.relative_to(root)
-    except ValueError:
-        return None, "附件路径越界"
     if p.suffix.lower() not in ATTACH_EXT:
         return None, "不支持的附件类型"
     if must_exist and not p.is_file():
@@ -1990,7 +2068,7 @@ def tool_web_fetch(args):
         "Accept": "text/html,application/json,text/plain,*/*",
     })
     try:
-        with urllib.request.build_opener(_SafeRedirect()).open(req, timeout=WEB_TIMEOUT) as f:
+        with _public_opener().open(req, timeout=WEB_TIMEOUT) as f:
             ctype = (f.headers.get("Content-Type") or "").lower()
             raw = f.read(1500000)
             final = f.geturl()
@@ -2144,13 +2222,25 @@ def tool_register_artifact(args):
     stem = "%s_R%d_%s" % (re.sub(r"[^A-Za-z0-9_-]", "", tid)[:40] or "render",
                           int(t.get("round") or 1), safe)
     base = stem[:-len(ext)] if stem.endswith(ext) else stem
-    dst = OUTPUT_ROOT.resolve() / folder / stem
-    n = 2
-    while dst.exists():
-        dst = OUTPUT_ROOT.resolve() / folder / ("%s_%d%s" % (base, n, ext))
-        n += 1
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
+    with _ARTIFACT_DIR_LOCK:
+        n = 1
+        while True:
+            filename = stem if n == 1 else "%s_%d%s" % (base, n, ext)
+            dst, err = _artifact_path("output/" + folder + "/" + filename, binary=True)
+            if err:
+                return False, err
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                dest = dst.open("xb")
+                break
+            except FileExistsError:
+                n += 1
+    try:
+        with dest, src.open("rb") as source:
+            shutil.copyfileobj(source, dest)
+    except OSError:
+        dst.unlink(missing_ok=True)
+        raise
     label = _artifact_label(dst)
     return True, "成果已登记：%s（%d 字节，来源 %s）" % (label, size, redact(str(src)[:160]))
 
@@ -2458,7 +2548,7 @@ def ranked_skills(aid, query):
 
 
 def capability_hint(aid, task):
-    if not CAP_AUTO_DECIDE or not TOOLS_ENABLED:
+    if not TOOLS_ENABLED or not CAP_AUTO_DECIDE:
         return ""
     query = task["title"] + " " + (task.get("description") or "")[:2000]
     skills = ranked_skills(aid, query)
@@ -2962,26 +3052,40 @@ def inspect_delivery(rel):
     size = p.stat().st_size
     if not 0 < size <= (ARTIFACT_MAX if p.suffix.lower() in ARTIFACT_EXT else REGISTER_MAX):
         raise ValueError("成果为空或超限：" + rel)
-    data = p.read_bytes()
+    digest = hashlib.sha256()
+    with p.open("rb") as stream:
+        if p.suffix.lower() in ARTIFACT_EXT:
+            data = stream.read(ARTIFACT_MAX + 1)
+            digest.update(data)
+        else:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+                if stream.tell() > size:
+                    raise ValueError("核验时成果变大：" + rel)
+        if stream.tell() != size:
+            raise ValueError("核验时成果大小变化：" + rel)
     if p.suffix.lower() in ARTIFACT_EXT:
         text = data.decode("utf-8-sig")
         if not text.strip():
             raise ValueError("空白成果：" + rel)
         if p.suffix.lower() == ".json":
             json.loads(text)
-    return {"path": rel, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    return {"path": rel, "size": size, "sha256": digest.hexdigest()}
 
 
 def review_evidence(task, preview=True):
     sources = task["race_slots"] if task.get("race") and task.get("race_slots") else [task]
     lines = []
     for source in sources:
+        checks = source.get("checks") or []
+        if not source.get("artifact") or not any(c.get("path") == source["artifact"] for c in checks):
+            raise ValueError("缺少本轮执行报告的核验记录，需重新执行或人工确认")
         lines.extend(str(source.get("slot", "")) + " " + item for item in source.get("trace", []))
-        for check in source.get("checks", []):
+        for check in checks:
             rel = check["path"]
             if inspect_delivery(rel) != check:
                 raise ValueError("成果已变化，需重新检查：" + rel)
-            lines.append("%s %s · %d 字节" % (source.get("slot", ""), rel, check["size"]))
+            lines.append("%s %s · %d 字节 · SHA-256 %s" % (source.get("slot", ""), rel, check["size"], check["sha256"]))
             if preview and (rel != source.get("artifact") or check["size"] > 4000):
                 p, _ = _artifact_path(rel, must_exist=True, binary=True)
                 if p.suffix.lower() in ARTIFACT_EXT:
@@ -3139,19 +3243,22 @@ def do_execute(tid, executor_id, gen=None, slot=None):
                 raise ValueError("交付路径与自动报告冲突")
             receipts.add(artifact)
             extra["trace"] = trace
-            extra["checks"] = [inspect_delivery(path) for path in sorted(receipts)]
-            invalidate_lists()
-            post_chat(executor_id, "report", tid, "已核对 %d 份文件的大小和摘要，等待独立审核。" %
-                      len(receipts), [], role="自检")
         if WORKTREE_ENABLED and t.get("kind") == "code":
             wt, br, _ = task_worktree(t, slot)
             if wt:
                 stat, full = worktree_diff(wt)
                 diff_rel = worktree_diff_artifact(t, full, str(slot).lower() if slot else "")
                 extra["diff_stat"] = stat or "（worktree 内无文件改动）"
-                if diff_rel:
-                    post_chat(executor_id or "scheduler", "pass", tid,
+                if not diff_rel:
+                    raise ValueError("工作区 diff 未落盘")
+                receipts.add(diff_rel)
+                post_chat(executor_id or "scheduler", "pass", tid,
                               "代码 diff 已落盘：" + diff_rel, [], role="成果")
+        if LIVE:
+            extra["checks"] = [inspect_delivery(path) for path in sorted(receipts)]
+            invalidate_lists()
+            post_chat(executor_id, "report", tid, "已核对 %d 份文件的大小和摘要，等待独立审核。" %
+                      len(receipts), [], role="自检")
         # EXEC_DONE 会把竞速槽状态从 RUNNING 改成 DONE 并清 gen；先用回写前的有效性判定
         with LOCK:
             if not alive():
@@ -3303,7 +3410,8 @@ def do_review(tid, executor_id, reviewer_id, gen=None):
             change_state(tid, "DONE", reviewer=reviewer_id, error="")
             return
         elif v == "REJECT" and t["round"] < MAX_ROUNDS:
-            change_state(tid, "REWORK_QUEUED", executor=None, reviewer=None, round=t["round"] + 1,
+            reuse = {"worktree": ws.get("worktree", ""), "branch": ws.get("branch", "")} if racing else {}
+            change_state(tid, "REWORK_QUEUED", executor=None, reviewer=None, round=t["round"] + 1, **reuse,
                          assignee=ws["executor"] if racing else executor_id, race=False,
                          error=f"竞速双份均不合格，仅胜者 {winner} 槽返工（败者保留作对照）" if racing
                          else f"被 {agent['name']} 封驳，打回返工")
@@ -3684,6 +3792,11 @@ def collect_dispatch_actions():
                 continue
             if not deps_ready(t):
                 continue
+            if (t.get("race") and not RACE_ENABLED) or (t.get("kind") == "code" and not WORKTREE_ENABLED):
+                wait = "任务依赖的竞速或 worktree 开关已关闭，等待恢复设置"
+                if t.get("dispatch_reason") != wait:
+                    acts.append(("dispatch_wait", t["id"], wait))
+                continue
             if RACE_ENABLED and t.get("race"):
                 if t.get("race_slots"):
                     # 重启/停滞重试后：把 PENDING 槽重新派出去，不重建槽、不丢另一槽结果
@@ -3704,8 +3817,13 @@ def collect_dispatch_actions():
                     continue
                 choices, wait = dispatch_choices(t, ids, reserved)
                 pool = [aid for aid, _ in choices]
-                if len(pool) < 2 or sum(reserved.get(a) is None for a in ids) < 3:
+                if len(ids) < 3:
                     acts.append(("race_degrade", t["id"], "就绪 Agent 不足 3 位（2 执行 + 1 审核）"))
+                    continue
+                if len(pool) < 2:
+                    reason = wait or "等待两位匹配能力的执行者空闲"
+                    if t.get("dispatch_reason") != reason:
+                        acts.append(("dispatch_wait", t["id"], reason))
                     continue
                 slots = [{"slot": sl, "executor": ex, "status": "PENDING", "output": "",
                           "artifact": "", "gen": "", "worktree": "", "branch": "", "diff_stat": "",
@@ -3799,6 +3917,14 @@ def run_action(act):
         change_state(tid, "BLOCKED", gen="", error=reason)
         hold_brief_for_task(tid)
         return None
+    if kind in ("race_init", "race_assign", "race_degrade") and not RACE_ENABLED:
+        return None
+    if kind in ("assign", "race_assign"):
+        pending = TASKS.get(act[1]) or {}
+        if pending.get("kind") == "code" and not WORKTREE_ENABLED:
+            return None
+        if bool(pending.get("race")) != (kind == "race_assign"):
+            return None
     if kind == "race_init":
         _, tid, slots = act
         t = TASKS.get(tid)
@@ -3840,8 +3966,11 @@ def run_action(act):
         if not s or s.get("status") != "PENDING":
             return None
         if WORKTREE_ENABLED and t.get("kind") == "code":
-            if s.get("worktree") and Path(s["worktree"]).is_dir():
-                pass                            # 返工 / 重试复用同一槽 worktree
+            if s.get("worktree"):
+                if not Path(s["worktree"]).is_dir():
+                    change_state(tid, "BLOCKED", gen="", error="竞速 worktree 目录已不存在")
+                    hold_brief_for_task(tid)
+                    return None
             elif git_repo():
                 ok, d, br, err = worktree_create(tid, slot.lower())
                 if not ok:
@@ -3850,7 +3979,9 @@ def run_action(act):
                     return None
                 s["worktree"], s["branch"] = str(d), br
             else:
-                runtime_notice("wt-no-repo", "code 竞速任务：当前目录不是 git 仓库，worktree 隔离降级。", tid)
+                change_state(tid, "BLOCKED", gen="", error="无法确认 Git 仓库，未启动竞速 worktree")
+                hold_brief_for_task(tid)
+                return None
         if s.get("executor") != ex:
             s["dispatch_reason"] = "竞速恢复，重新匹配空闲执行者"
         s.update(executor=ex, status="RUNNING", gen=gen)
@@ -3892,15 +4023,9 @@ def run_action(act):
             return None
         fields, werr = worktree_assign_fields(t)
         if werr:
-            if "不是 git 仓库" in werr:
-                runtime_notice("wt-no-repo",
-                               "code 任务《%s》：当前目录不是 git 仓库，worktree 隔离降级为普通 output/ 流程。" %
-                               t.get("title", tid), tid)
-                fields = {}
-            else:
-                change_state(tid, "BLOCKED", gen="", error=werr)
-                hold_brief_for_task(tid)
-                return None
+            change_state(tid, "BLOCKED", gen="", error=werr)
+            hold_brief_for_task(tid)
+            return None
         BUSY[ex] = tid
         change_state(tid, "ASSIGNED", executor=ex, reviewer=ring_next(ex) or "", gen=gen,
                      dispatch_reason=reason, error="", **fields)
@@ -3958,6 +4083,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if self.path.startswith(("/artifacts/", "/attachments/")):
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:")
         self.end_headers()
         self.wfile.write(body)
 
@@ -3966,24 +4094,31 @@ class Handler(BaseHTTPRequestHandler):
         可挡住恶意网页经 DNS rebinding 调用 /api/setup、/api/shutdown 等写接口，
         同时不破坏本机脚本（curl 无 Origin）与看板（同域 Origin）。"""
         host = (self.headers.get("Host") or "").lower()
-        h = host.split(":", 1)[0].strip("[]")
-        if h not in ("127.0.0.1", "localhost", "::1"):
-            return False
-        origin = self.headers.get("Origin")
-        if origin and origin != "null":
-            o = urlparse(origin)
-            oh = (o.hostname or "").lower()
-            if o.scheme not in ("http", "https") or oh not in ("127.0.0.1", "localhost", "::1"):
+        try:
+            local = urlparse("http://" + host)
+            if local.hostname not in ("127.0.0.1", "localhost", "::1"):
                 return False
-        return True
+            if local.username is not None or local.netloc != host or local.port == 0:
+                return False
+            origin = self.headers.get("Origin")
+            return origin is None or origin.lower() == "http://" + host
+        except ValueError:
+            return False
 
     def _body(self):
         n = int(self.headers.get("Content-Length", 0))
+        if n < 0:
+            raise ValueError("请求长度错误")
         if n > MAX_BODY:
             raise ValueError("请求体超过 24MB 上限")
-        return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+        body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+        if not isinstance(body, dict):
+            raise ValueError("请求应为 JSON 对象")
+        return body
 
     def do_GET(self):
+        if not self._local_request():
+            return self._send(403, {"error": "仅允许本机同源访问"})
         path = urlparse(self.path).path
         if path in ("/", "/index.html", "/setup"):
             page = SETUP_HTML if path == "/setup" else HTML_PATH
@@ -4066,8 +4201,8 @@ class Handler(BaseHTTPRequestHandler):
                     "worktree_enabled": WORKTREE_ENABLED, "race_enabled": RACE_ENABLED,
                     "at_dispatch_enabled": AT_DISPATCH_ENABLED,
                     "agents": agents,
-                    "tasks": list((_ACTIVE if board else TASKS).values()),
-                    "briefs": list(BRIEFS.values()),
+                    "tasks": copy.deepcopy(list((_ACTIVE if board else TASKS).values())),
+                    "briefs": copy.deepcopy(list(BRIEFS.values())),
                     "events": _recent(EVENTS, 120),
                     "messages": _recent(MESSAGES, 200),
                     "artifacts": list_artifacts(),
@@ -4132,7 +4267,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith(("/artifacts/", "/attachments/")):
             _, zone, rel = path.split("/", 2)
             if zone == "artifacts":
-                p, e = _artifact_path(unquote(rel), must_exist=True, binary=True)
+                rel = unquote(rel)
+                if not rel.startswith(("output/", "shared/")):
+                    return self._send(404, {"error": "未知成果区"})
+                p, e = _artifact_path(rel, must_exist=True, binary=True)
                 types = ARTIFACT_CT
             else:
                 p, e = _attach_path(unquote(rel), must_exist=True)
@@ -4421,6 +4559,10 @@ class Handler(BaseHTTPRequestHandler):
                 title = str(body.get("title", "")).strip()
                 if not title:
                     return self._send(400, {"error": "title required"})
+                if body.get("race") and not RACE_ENABLED:
+                    return self._send(409, {"error": "竞速开关已关闭"})
+                if str(body.get("kind", "")).strip().lower() == "code" and not WORKTREE_ENABLED:
+                    return self._send(409, {"error": "worktree 开关已关闭"})
                 tid = "T-" + datetime.now().strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4].upper()
                 d = {"title": title, "description": str(body.get("description", "")).strip(),
                      "assignee": body.get("assignee") or None}
@@ -4428,7 +4570,7 @@ class Handler(BaseHTTPRequestHandler):
                     d["kind"] = "code" if str(body.get("kind", "")).strip().lower() == "code" else ""
                 if RACE_ENABLED:
                     d["race"] = bool(body.get("race"))
-                if d["assignee"] and d["assignee"] not in AGENT_MAP:
+                if d["assignee"] and (not isinstance(d["assignee"], str) or d["assignee"] not in AGENT_MAP):
                     return self._send(400, {"error": "未知执行者"})
                 log_event("TASK_CREATED", tid, d)
                 self._send(200, {"ok": True, "task_id": tid, "status": TASKS[tid]["status"]})
@@ -4492,6 +4634,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif task.get("approval_required"):
                     status, note = "QUEUED", "授权执行，等待派单"
                 else:
+                    if LIVE and (task.get("checks") or task.get("race_slots")):
+                        try:
+                            review_evidence(task, preview=False)
+                        except (ValueError, OSError) as exc:
+                            return self._send(409, {"error": str(exc)})
                     status, note = "DONE", "人工验收放行"
                 log_event("HUMAN_DECISION", tid, {"status": status, "note": body.get("note") or note})
                 resume_brief_by_task(tid, act)

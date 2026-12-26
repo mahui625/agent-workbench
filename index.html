@@ -439,7 +439,7 @@ function renderArchive() {
       ${t.dispatch_reason ? `<span title="${esc(t.dispatch_reason)}">${esc(short(t.dispatch_reason, 36))}</span>` : ""}
       ${t.review?.reviewer ? `<span title="${esc(t.review.summary)}">审核 · ${esc(agentName(t.review.reviewer))} ${esc(t.review.verdict)}</span>` : ""}
       ${t.checks?.length ? `<span title="${esc(t.checks.map(c => c.path).join("\n"))}">文件核验 ${t.checks.length}</span>` : ""}
-      ${t.branch && t.status === "DONE" ? `<span class="arowacts"><button class="sm" data-wact="merge" data-id="${esc(t.id)}">合并</button><button class="sm" data-wact="clean" data-id="${esc(t.id)}">清理</button></span>` : ""}
+      ${state.worktree_enabled && t.branch && t.status === "DONE" ? `<span class="arowacts"><button class="sm" data-wact="merge" data-id="${esc(t.id)}">合并</button><button class="sm" data-wact="clean" data-id="${esc(t.id)}">清理</button></span>` : ""}
     </div>`).join("");
 }
 
@@ -588,6 +588,12 @@ function render() {
   $("updated").textContent = new Date().toLocaleTimeString("zh-CN", {hour12:false});
   const ao = $("advOpts");
   if (ao) ao.style.display = (state.worktree_enabled || state.race_enabled) ? "block" : "none";
+  for (const [id, enabled] of [["optCode", state.worktree_enabled], ["optRace", state.race_enabled]]) {
+    const input = $(id);
+    input.disabled = !enabled;
+    input.closest("label").style.display = enabled ? "" : "none";
+    if (!enabled) input.checked = false;
+  }
   renderAgents(); renderStats(); renderGate(); renderCols(); renderFeed(); renderChat(); renderDesktop(); renderShared(); renderArtifacts(); renderAttachments();
 }
 
