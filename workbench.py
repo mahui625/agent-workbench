@@ -4141,7 +4141,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True, "task_id": tid})
             elif path == "/api/demo":
                 samples = body.get("tasks") or [
-                    {"title": "起草工作台验收清单", "description": "列出三 Agent 互审流程的 5 条验收标准与交付物，供其他 Agent 审核"},
+                    {"title": "起草工作台验收清单", "description": "列出四 Agent 互审流程的 5 条验收标准与交付物，供其他 Agent 审核"},
                     {"title": "检查任务队列并发规则", "description": "核查是否存在同一 Agent 同时处理两项任务的风险，给出结论与改进建议"},
                     {"title": "评审任务看板信息层级", "description": "从可读性角度评审看板卡片应包含哪些字段，给出精简建议"},
                 ]
@@ -4210,10 +4210,10 @@ def main():
         with AI_LOG_PATH.open("r", encoding="utf-8") as f:
             LOG_SEQ = sum(1 for line in f if line.strip())
     ap = argparse.ArgumentParser()
-    ap.add_argument("--live", action="store_true", help="真实调用三个本机 CLI（默认 dry-run 演示）")
+    ap.add_argument("--live", action="store_true", help="真实调用各 Agent 的 API/CLI（默认 dry-run 演示）")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--start", action="store_true", help="启动后立即开始派单")
-    ap.add_argument("--cli", action="store_true", help="切回三个本机 CLI 适配器")
+    ap.add_argument("--cli", action="store_true", help="切回各 Agent 的本机 CLI 适配器")
     args = ap.parse_args()
     if args.cli:
         cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))

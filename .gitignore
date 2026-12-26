@@ -15,6 +15,7 @@ workbench.log
 output/
 attachments/
 shared/
+worktrees/
 
 # ---- Python ----
 __pycache__/
