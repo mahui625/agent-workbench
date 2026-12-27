@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from datetime import datetime
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,6 +49,9 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request
 
 BASE = Path(__file__).resolve().parent
+_SERVICE_START = time.monotonic()
+_TOOL_LOCK = threading.Lock()
+_TOOL_PROCESSES = weakref.WeakSet()
 CONFIG_PATH = BASE / "config.json"
 LEDGER_PATH = BASE / "tasks.jsonl"
 BRIEF_PATH = BASE / "briefs.jsonl"
@@ -3455,6 +3459,33 @@ def _model_params(args):
                 radius=r,holes=checked)
 
 
+def _start_tool(command, **kwargs):
+    with _TOOL_LOCK:
+        proc = subprocess.Popen(command, shell=False, close_fds=True, stdout=subprocess.PIPE,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs)
+        _TOOL_PROCESSES.add(proc)
+    return proc
+
+
+def _tool_context():
+    path = os.environ.get("PATH", "").lower()
+    info = dict(service_pid=os.getpid(), uptime_ms=int((time.monotonic() - _SERVICE_START) * 1000),
+                shell=False, close_fds=True, safe_bin="safe-bin" in path,
+                sandbox_path="sandbox-center-runtime-kit" in path,
+                env_keys=sorted(key for key in os.environ if key.upper().startswith(
+                    ("CODEBUDDY_", "WORKBUDDY_", "SAFE_", "LSBOX_", "SANDBOX_", "PYTHON"))))
+    with _TOOL_LOCK:
+        info["active_tool_children"] = sum(proc.poll() is None for proc in list(_TOOL_PROCESSES))
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        in_job = ctypes.c_int()
+        if kernel.IsProcessInJob(ctypes.c_void_p(-1), None, ctypes.byref(in_job)):
+            info["in_job"] = bool(in_job.value)
+        info["tsbx_loaded"] = bool(kernel.GetModuleHandleW("tsbx.dll"))
+    return info
+
+
 def _build_model(args, stage):
     params = _model_params(args)
     cad, blender = _freecad_python(), _blender_exe()
@@ -3474,6 +3505,7 @@ def _build_model(args, stage):
         for attempt in (1, 2):
             started = time.perf_counter()
             failure = ""
+            child_pid = winerror = None
             try:
                 if attempt == 2:
                     for entry in set(stage.iterdir()) - preserved:
@@ -3484,22 +3516,32 @@ def _build_model(args, stage):
                 if label == "FreeCAD":
                     (stage / "params.json").write_text(json.dumps(params, ensure_ascii=False), encoding="utf8")
                 script.write_text(code, encoding="utf8")
-                proc = subprocess.run([*command, str(script)], cwd=stage, env=env, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
-                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                rc, raw = proc.returncode, proc.stdout or b""
+                with _start_tool([*command, str(script)], cwd=stage, env=env, stdin=subprocess.DEVNULL,
+                                 stderr=subprocess.STDOUT) as proc:
+                    child_pid = proc.pid
+                    try:
+                        raw, _ = proc.communicate(timeout=timeout)
+                    except subprocess.TimeoutExpired as exc:
+                        proc.kill()
+                        exc.output, _ = proc.communicate()
+                        raise
+                    rc = proc.returncode
             except (OSError, subprocess.TimeoutExpired) as exc:
-                rc, raw = getattr(exc, "winerror", None) or type(exc).__name__, getattr(exc, "stdout", None) or b""
+                winerror = getattr(exc, "winerror", None)
+                rc, raw = type(exc).__name__, getattr(exc, "stdout", None) or b""
                 failure = redact(str(exc))
             out = raw.decode("utf8", "replace").strip()
             ok = rc == 0 and marker in out
-            retry = attempt == 1 and (rc == 5 or (not failure and not out))
+            retry = attempt == 1 and rc == 5 and not raw
             detail = f"{label} 失败 ({rc})：" + (redact(out)[-500:] or "无输出") + failure
+            if rc == 5 and not raw:
+                detail += "；请检查启动会话是否已结束，用 --clean-service 前台常驻后重试"
             ai_log("INFO" if ok else "WARN" if retry else "ERROR", "MODEL_STAGE", args.get("_tid"),
                    agent=args.get("_agent"), role=label, result="OK" if ok else "RETRY" if retry else "FAILED",
                    summary=label + " 完成" if ok else detail, duration_ms=int((time.perf_counter()-started)*1000),
                    context=dict(executable=command[0], script=str(script), cwd=str(stage), params=params,
-                                env_present=fingerprint, stdout_bytes=len(raw), returncode=rc, attempt=attempt))
+                                env_present=fingerprint, stdout_bytes=len(raw), returncode=rc, attempt=attempt,
+                                child_pid=child_pid, winerror=winerror, marker_ok=marker in out, **_tool_context()))
             if ok:
                 return
             if not retry:
@@ -3568,12 +3610,12 @@ def _mcp_stdio(server, steps):
              "env_present": {k: ("1" if env.get(k) else "0") for k in _diag_watch},
              "steps": [str(s[0]) for s in steps], "timeout": MCP_TIMEOUT}
     try:
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                             env=env, cwd=server.get("cwd") or None, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        p = _start_tool(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        encoding="utf-8", errors="replace", env=env, cwd=server.get("cwd") or None)
     except Exception as ex:
         ai_log("ERROR", "MCP_STDIO_DIAG", result="SPAWN_FAIL", summary="MCP 进程创建失败诊断",
-               context={**_diag, "error": redact(str(ex)[:200])})
+               context={**_diag, **_tool_context(), "winerror": getattr(ex, "winerror", None),
+                        "error": redact(str(ex)[:200])})
         return [], "启动 MCP 失败：" + redact(str(ex)[:200])
     q = queue.Queue()
     _diag_io = {"stdout_eof": False, "stderr_bytes": 0, "stderr_tail": b"", "stderr_last": time.time()}
@@ -3682,7 +3724,7 @@ def _mcp_stdio(server, steps):
             ai_log("WARN" if err else "INFO", "MCP_STDIO_DIAG",
                    result="ERR" if err else "OK",
                    summary="MCP stdio 清理前诊断快照" + ("（首错：" + str(err)[:120] + "）" if err else ""),
-                   context={**_diag, **_diag_snapshot})
+                   context={**_diag, **_diag_snapshot, **_tool_context()})
         except (OSError, LocalConfigError) as exc:
             print(f"MCP 诊断记录失败：{exc}", file=sys.stderr)
         try:
@@ -3711,6 +3753,8 @@ def _mcp_stdio(server, steps):
                         "stderr_bytes": _diag_io["stderr_bytes"]})
     if err.startswith("MCP 进程提前退出") and _diag_poll is not None:
         err += f"（清理前退出码 {_diag_poll}）"
+        if _diag_poll == 5:
+            err += "；请检查启动会话是否已结束，用 --clean-service 前台常驻后重试"
     return results, err
 
 
@@ -4593,6 +4637,8 @@ def _try_native_repair(tid, agent, prompt, receipts, trace, alive, previous=None
 
 
 def _repair_execution(tid, agent, prompt, receipts, trace, alive, error, attempted):
+    if attempted.get("_model_start_failed"):
+        return None
     aid = agent["id"]
     task = TASKS[tid]
     # 自修使用同一工具预算。生成模型无法补齐未交付的其他文件。
@@ -4711,6 +4757,9 @@ def execute_with_tools(tid, agent, prompt, *, review=False, receipts=None, alive
             elif name == "mcp_call":
                 label += " " + str(args.get("server", "")) + "/" + str(args.get("tool_name") or "tools/list")
             trace.append(("成功 " if ok else "失败 ") + label[:140])
+        if name == "local_model" and not ok and re.search(r"(?:FreeCAD|Blender) 失败 \(5\)：无输出", result):
+            attempted["_model_start_failed"] = True
+            return 1, "", "local_model %s：%s" % (args.get("kind"), short_line(result, 200))
         with LOCK:
             if not alive or alive():
                 task["updated_at"] = now()
@@ -6345,6 +6394,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "not found"})
 
 
+def _clean_service_env():
+    drop = {"PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "VIRTUAL_ENV", "NODE_OPTIONS", "BASH_ENV",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    prefixes = ("CODEBUDDY_", "LSBOX_", "SANDBOX_", "WORKBUDDY_", "BROWSER_USE_", "PLAYWRIGHT_MCP_")
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() not in drop and not key.upper().startswith(prefixes)}
+    if "PATH" in env:
+        env["PATH"] = os.pathsep.join(part for part in env["PATH"].split(os.pathsep)
+                                     if "sandbox-center-runtime-kit" not in part.lower())
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    return env
+
+
 def main():
     global LIVE, PAUSED, LOG_SEQ, SRV
     last = tail_jsonl(AI_LOG_PATH, 1)
@@ -6357,8 +6419,15 @@ def main():
     ap.add_argument("--live", action="store_true", help="真实调用各 Agent 的 API/CLI（默认 dry-run 演示）")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--start", action="store_true", help="启动后立即开始派单")
+    ap.add_argument("--clean-service", action="store_true", help="净化环境并前台守候服务；需保持启动会话运行")
     ap.add_argument("--cli", action="store_true", help="切回各 Agent 的本机 CLI 适配器")
     args = ap.parse_args()
+    if args.clean_service:
+        print("[workbench] 前台守候：请保持启动会话运行，不要使用启动后立即退出的包装脚本。", flush=True)
+        argv = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--port", str(args.port)]
+        argv.extend(flag for flag, enabled in (("--live", args.live), ("--start", args.start),
+                                               ("--cli", args.cli)) if enabled)
+        sys.exit(subprocess.call(argv, env=_clean_service_env(), close_fds=True, shell=False))
     if args.cli:
         cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         cfg["backend"] = "cli"
