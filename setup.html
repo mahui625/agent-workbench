@@ -291,8 +291,16 @@ code{color:#aecfff;white-space:normal}
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path, body){
-  const r = await fetch(path, body && {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
-  return r.json();
+  try {
+    const r = await fetch(path, body && {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+    const data = await r.json();
+    if (!r.ok || !data || typeof data !== "object" || Array.isArray(data) || data.error)
+      throw new Error(data?.error || "响应异常 HTTP " + r.status);
+    return data;
+  } catch (err) {
+    if (!body) throw err;
+    return {ok:false, error:"请求失败 · " + err.message};
+  }
 }
 let S = {};
 function show(el, msg, ok){ el.textContent = msg; el.className = "msg " + (ok ? "ok" : "err"); }
@@ -303,6 +311,7 @@ async function load(){
   try{
     const data = await api("/api/setup");
     if (version !== setupVersion) return;
+    if (typeof data.backend !== "string" || !data.agents) throw new Error("成员数据不完整");
     S = data;
     const accounts = Object.values(S.agents || {});
     const readyCount = accounts.filter(a=>a.ready).length;
@@ -390,11 +399,13 @@ function renderDiscover(){
   badge.className = "badge" + ((c.available || 0) ? " ok" : "");
   const order = {available:0, needs_args:1, added:2, disabled:3};
   const shown = rows.filter(r=>r.state !== "missing").sort((a,b)=>(order[a.state]??9)-(order[b.state]??9));
-  const offCustom = (d.custom_agents || []).filter(a=>a.disabled);
-  $("discList").innerHTML = shown.map(discRow).join("") + offCustom.map(a=>`<div class="drow">
+  const listed = new Set(shown.map(r=>r.id));
+  const disabled = d.disabled_agents || (d.custom_agents || []).filter(a=>a.disabled);
+  const unlisted = disabled.filter(a=>!listed.has(a.id));
+  $("discList").innerHTML = shown.map(discRow).join("") + unlisted.map(a=>`<div class="drow">
     <span class="ab" style="background:${esc(a.color)}">${esc(a.badge)}</span>
     <span class="aname">${esc(a.name)}</span>
-    <span class="dpath">${esc(a.cmd || "自定义")}</span>
+    <span class="dpath">${esc(a.cmd || a.id)}</span>
     <span class="dacts"><span class="badge">已停用</span><button type="button" class="sm" data-enable="${esc(a.id)}">启用</button></span>
   </div>`).join("") || `<div class="sub">未发现可添加的 CLI；可在下方「自定义 Agent」里手动填写命令。</div>`;
   const miss = rows.filter(r=>r.state === "missing");
@@ -435,11 +446,13 @@ $("btnScan").addEventListener("click", async ()=>{
   b.disabled = true; b.textContent = "探测中…";
   try{
     const d = await api("/api/agents/discover?refresh=1");
-    if(d && d.presets){ S.discover = d; renderDiscover(); }
+    if(!Array.isArray(d.presets)) throw new Error("探测结果不完整");
+    S.discover = d;
+    renderDiscover();
     const c = (d && d.counts) || {};
     show($("poolMsg"), "探测完成：可添加 " + (c.available || 0) + " 个，已添加 " + (c.added || 0) + " 个", true);
   }catch(err){ show($("poolMsg"), "探测失败：" + err, false); }
-  b.disabled = false; b.textContent = "重新探测";
+  finally { b.disabled = false; b.textContent = "重新探测"; }
 });
 $("discList").addEventListener("click", async e=>{
   const b = e.target.closest("button");
@@ -449,14 +462,14 @@ $("discList").addEventListener("click", async e=>{
     if(!confirm("把「" + (r0.name || b.dataset.add) + "」加入派单与互审？")) return;
     b.disabled = true;
     const r = await api("/api/setup", {scope:"add_agent", preset_id:b.dataset.add});
-    if(!r.ok) b.disabled = false;
+    b.disabled = false;
     await afterAgentChange(r, "已添加「" + ((r.agent && r.agent.name) || r0.name || b.dataset.add) + "」，立即生效");
     return;
   }
   if(b.dataset.enable){
     b.disabled = true;
     const r = await api("/api/setup", {scope:"toggle_agent", agent_id:b.dataset.enable, enabled:true});
-    if(!r.ok) b.disabled = false;
+    b.disabled = false;
     await afterAgentChange(r, "已重新启用「" + b.dataset.enable + "」");
     return;
   }
@@ -533,7 +546,7 @@ $("agentList").addEventListener("click", async e=>{
   if(act === "disable" || act === "remove"){
     const label = act === "disable" ? "停用" : "删除";
     const nm = card.querySelector(".aname") ? card.querySelector(".aname").textContent : id;
-    const tip = act === "remove" ? "自定义定义会从本机移除。" : "停用后不参与派单与互审，可随时重新启用。";
+    const tip = act === "remove" ? "将同时删除该成员的本机专属接口、密钥和额度配置。" : "停用后不参与派单与互审，可随时重新启用。";
     if(!confirm("确认" + label + " Agent「" + nm + "」？" + tip)) return;
     btn.disabled = true;
     const r = act === "disable"
@@ -643,11 +656,13 @@ $("btnLogin").addEventListener("click", async ()=>{
 $("btnCli").addEventListener("click", ()=>switchBackend("cli"));
 $("btnApi").addEventListener("click", ()=>switchBackend("api"));
 $("btnTest").addEventListener("click", async ()=>{
-  await api("/api/tasks", {
+  const created = await api("/api/tasks", {
     title:"一句话说明环形互审的价值（真实闭环）",
     description:"只用一句不超过40个汉字的话，说明多Agent环形互审为什么比单个Agent自己审自己更可靠。不要读写任何文件，不要调用任何工具，直接输出这一句话即可。"
   });
-  await api("/api/control", {action:"resume"});
+  if(created.error) return show($("cliMsg"), created.error, false);
+  const resumed = await api("/api/control", {action:"resume"});
+  if(resumed.error) return show($("cliMsg"), resumed.error, false);
   location.href = "/";
 });
 load();

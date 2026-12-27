@@ -319,7 +319,7 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
   <div class="chatlist" id="chatlist" tabindex="0" aria-label="群聊消息"></div>
   <form class="chatcomposer" id="chatForm">
     <input aria-label="群聊消息内容" id="chatText" placeholder="补充背景，审批请用任务卡" autocomplete="off">
-    <div class="atbtns"><button type="button" class="atbtn" data-at="@dsh ">@DSH</button><button type="button" class="atbtn" data-at="@codebuddy ">@WB</button><button type="button" class="atbtn" data-at="@codex ">@CX</button><button type="button" class="atbtn" data-at="@豆包 ">@豆包</button></div>
+    <div class="atbtns" id="atButtons"></div>
     <button class="primary" type="submit">发送</button>
     <button id="dispatchChat" type="submit" title="只 @ 一位 Agent 后创建新任务">@ 派单</button>
   </form>
@@ -594,7 +594,26 @@ function renderChat() {
   if (nearBottom) list.scrollTop = list.scrollHeight;
 }
 
+let memberKey = "";
+function syncMembers(agents) {
+  const key = JSON.stringify(agents.map(a => [a.id, a.name]));
+  if (memberKey === key) return;
+  const sel = $("assignee"), previous = sel.value;
+  sel.replaceChildren(new Option("自动派单", ""), ...agents.map(a => new Option(a.name, a.id)));
+  if (agents.some(a => a.id === previous)) sel.value = previous;
+  $("atButtons").replaceChildren(...agents.map(a => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "atbtn";
+    button.dataset.at = "@" + a.id + " ";
+    button.textContent = "@" + a.name;
+    return button;
+  }));
+  memberKey = key;
+}
+
 function render() {
+  syncMembers(state.agents);
   tasksById = new Map(state.tasks.map(t => [t.id, t]));
   agentsById = new Map(state.agents.map(a => [a.id, a]));
   const mode = $("mode");
@@ -630,6 +649,7 @@ async function refresh() {
     const q = new URLSearchParams({view:"board", since:state?.stamp || "", archive:state?.archiveVersion || ""});
     const d = await api("/api/state?" + q);
     if (d.unchanged) return;
+    if (!Array.isArray(d.agents)) throw new Error(d.error || "成员状态不可用");
     if (!d.archiveVersion) {
       d.archive = d.tasks.filter(t => ["DONE","CANCELLED"].includes(t.status));
       d.tasks = d.tasks.filter(t => !["DONE","CANCELLED"].includes(t.status));
@@ -798,11 +818,13 @@ $("chatForm").addEventListener("submit", async e => {
     : "已发送至 " + (r.task_id === "GLOBAL" ? "全部话题" : r.task_id);
   refresh();
 });
-document.querySelectorAll(".atbtn").forEach(b => b.addEventListener("click", () => {
+$("atButtons").addEventListener("click", e => {
+  const b = e.target.closest("[data-at]");
+  if (!b) return;
   const el = $("chatText");
   el.value += b.dataset.at;
   el.focus();
-}));
+});
 $("chatFilter").addEventListener("change", renderChat);
 
 $("sharedForm").addEventListener("submit", async e => {
@@ -821,8 +843,7 @@ $("ctxAdd").addEventListener("toggle", async e => {
 });
 
 refresh().then(() => {
-  const sel = $("assignee");
-  state.agents.forEach(a => sel.add(new Option(a.name, a.id)));
+  if (!state) return;
   $("refs").innerHTML = "<details><summary>参考架构</summary>" + state.references.map(u => {
     const m = u.match(/^(https:\/\/github\.com\/[^ ]+)/);
     return m ? `<a href="${esc(m[1])}" target="_blank">${esc(u.split(" ")[0])}</a> ${esc(u.slice(m[1].length))}` : esc(u);

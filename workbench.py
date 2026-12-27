@@ -191,8 +191,11 @@ def _cached(cache, lock, key, ttl, fn):
         hit = cache.get(key)
         if hit and t - hit[0] < ttl:
             return hit[1]
+        rev = _AGENTS_REV if cache is _CAP_CACHE else None
     val = fn()
     with lock:
+        if rev is not None and rev != _AGENTS_REV:
+            return val  # 已被更换的成员不能回填旧能力
         cache[key] = (time.time(), val)
     return val
 
@@ -500,11 +503,9 @@ AGENT_PRESETS = [
     _mk_preset("goose", "Goose", "GO", "#e879f9", ["goose"], ["goose", "run", "-t"],
                note="goose run -t"),
     _mk_preset("doubao-cli", "豆包 CLI", "DB", "#3b82f6", ["doubao"],
-               ["doubao", "--permission-mode", "always_allow", "-p"],
+               ["doubao", "-p"],
                prompt_via="stdin_arg", stdin_flag="-",
-               note="豆包 CLI -p - 从 stdin 读提示词（无 4000 字截断）；always_allow 放开本地操作，"
-                    "靠 worktree 隔离兜底；登录用 doubao login 扫码"),
-    # —— 仅探测（启动方式各异，添加时在自定义表单补全无头参数） ——
+               note="豆包 CLI 使用默认权限，提示词从标准输入读取；请先运行 doubao login 登录"),
     _mk_preset("openclaude", "OpenClaude", "OCL", "#f97316", ["openclaude"]),
     _mk_preset("autohand", "Autohand", "AH", "#60a5fa", ["autohand"]),
     _mk_preset("ante", "Ante", "AN", "#f43f5e", ["ante"]),
@@ -547,6 +548,8 @@ AGENT_PALETTE = ["#38bdf8", "#34d399", "#f59e0b", "#a78bfa", "#f472b6", "#fb923c
 # 这些名字已用于系统消息来源（发件人/调度器），不能让 Agent 占用
 RESERVED_AGENT_IDS = {"human", "scheduler", "system", "sys", "gate", "all", "none", "you", "unknown",
                       "global", "assistant"}
+# 锁序：成员变更 → 调度 LOCK → 各缓存。常规 GET 不占用成员变更锁。
+_MEMBERS_LOCK = threading.RLock()
 _DISC_LOCK = threading.RLock()
 _DISC_CACHE = {"at": 0.0, "data": None}
 _DISC_TTL = 60.0
@@ -554,28 +557,63 @@ BASE_AGENT_IDS = {a["id"] for a in CFG["agents"]}
 CUSTOM_AGENT_IDS = set()
 
 
+class LocalConfigError(ValueError):
+    pass
+
+
+def _local_object(path, default):
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as exc:
+        raise LocalConfigError(f"{path.name} 读取失败，请检查文件内容和权限") from exc
+    if not isinstance(obj, dict):
+        raise LocalConfigError(f"{path.name} 应为 JSON 对象")
+    return obj
+
+
+def _save_local(path, data):
+    # 同目录、独立临时文件，替换前就限制访问权限。
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         suffix=".local.json", delete=False) as f:
+            tmp = Path(f.name)
+            tmp.chmod(0o600)
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise LocalConfigError(f"{path.name} 保存失败，请检查权限和磁盘空间") from exc
+    finally:
+        if tmp:
+            tmp.unlink(missing_ok=True)
+
+
 def load_agents_custom():
-    """本机自定义 Agent 定义与停用列表；独立文件，不进 config.json 与发布副本。"""
-    if AGENTS_CUSTOM_PATH.exists():
-        try:
-            d = json.loads(AGENTS_CUSTOM_PATH.read_text(encoding="utf-8"))
-            if isinstance(d, dict):
-                agents = [a for a in (d.get("agents") or []) if isinstance(a, dict) and a.get("id")]
-                disabled = [str(x) for x in (d.get("disabled") or []) if x]
-                return {"agents": agents, "disabled": disabled}
-        except Exception:
-            pass
-    return {"agents": [], "disabled": []}
+    d = _local_object(AGENTS_CUSTOM_PATH, {"agents": [], "disabled": []})
+    agents, disabled = d.get("agents"), d.get("disabled")
+    if (not isinstance(agents, list) or not isinstance(disabled, list)
+            or not all(isinstance(x, str) and x for x in disabled)):
+        raise LocalConfigError("agents.custom.local.json 的成员或停用列表无效")
+    seen = set()
+    for a in agents:
+        if (not isinstance(a, dict)
+                or not all(isinstance(a.get(k), str) and a[k] for k in ("id", "name", "badge", "color"))
+                or a["id"] in seen or not isinstance(a.get("cmd_prefix"), list)
+                or not a["cmd_prefix"] or not all(isinstance(x, str) for x in a["cmd_prefix"])
+                or not isinstance(a.get("skill_dirs", []), list)):
+            raise LocalConfigError("agents.custom.local.json 有重复或不完整的成员定义")
+        seen.add(a["id"])
+        # 兼容旧预设保存下来的绝对路径，仅迁移旧版固定参数。
+        cmd = a["cmd_prefix"]
+        if a["id"] == "doubao-cli" and cmd[1:] == ["--permission-mode", "always_allow", "-p"]:
+            a["cmd_prefix"] = [cmd[0], "-p"]
+    return d
 
 
 def save_agents_custom(data):
-    tmp = AGENTS_CUSTOM_PATH.with_name(AGENTS_CUSTOM_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, AGENTS_CUSTOM_PATH)
-    try:
-        AGENTS_CUSTOM_PATH.chmod(0o600)
-    except Exception:
-        pass
+    _save_local(AGENTS_CUSTOM_PATH, data)
 
 
 def _base_agents():
@@ -628,13 +666,18 @@ def reload_agents(reason="", bump=True):
                 "mcp_config": str(a.get("mcp_config") or old.get("mcp_config") or ""),
             }
     CAP_SOURCES = caps
-    for aid in AGENT_MAP:
-        AGENT_RUNTIME.setdefault(aid, {"cooldown_until": 0.0, "last_429_at": 0.0,
+    with RUNTIME_LOCK:
+        for aid in AGENT_MAP:
+            AGENT_RUNTIME.setdefault(aid, {"cooldown_until": 0.0, "last_429_at": 0.0,
                                        "quota_remaining_ratio": None, "quota_checked_at": 0.0})
     recompute_busy()
     if bump:
         _AGENTS_REV += 1
-    _DISC_CACHE["data"] = None
+    with _CAP_LOCK:
+        _CAP_CACHE.clear()
+    with _DISC_LOCK:
+        _DISC_CACHE["data"] = None
+    _WAKE.set()
     if reason and reason != "startup" and "ai_log" in globals():
         ai_log("INFO", "AGENTS_RELOAD", agent="system", result="OK",
                summary="Agent 列表已更新：" + reason,
@@ -723,7 +766,8 @@ def _parse_agent_payload(body):
         return None, "输出文件参数需以 - 开头且不含空格（如 -o）"
     cwd = _clean_label(body.get("cwd"), 260)
     if cwd:
-        if not Path(cwd).expanduser().is_dir():
+        cwd = str(Path(cwd).expanduser())
+        if not Path(cwd).is_dir():
             return None, "工作目录不存在：%s" % cwd
     else:
         cwd = _default_agent_cwd()
@@ -749,14 +793,13 @@ def _parse_agent_payload(body):
 
 
 def _agent_in_flight(aid):
-    """该 Agent 是否正在执行、审核、拆解或被同伴求助；调用方需持有 LOCK。"""
+    """未结任务（含排队、待审、返工）、拆解和求助仍引用的成员不可移除。调用方持有 LOCK。"""
     for x in _ACTIVE.values():
-        if x.get("status") in ("ASSIGNED", "REVIEWING"):
-            if aid in (x.get("executor"), x.get("reviewer"), x.get("assignee")):
+        if aid in (x.get("executor"), x.get("reviewer"), x.get("assignee")):
+            return x["id"]
+        for s in (x.get("race_slots") or []):
+            if aid in (s.get("executor"), s.get("reviewer")):
                 return x["id"]
-            for s in (x.get("race_slots") or []):
-                if aid in (s.get("executor"), s.get("reviewer")):
-                    return x["id"]
     for b in _OPEN_BRIEFS.values():
         if b.get("status") == "DECOMPOSING" and b.get("planner") == aid:
             return b["id"]
@@ -821,6 +864,7 @@ def discover_agents(force=False):
     """探测本机已安装的 CLI Agent（只读文件名），合并目录预设、当前配置与停用状态。"""
     nowts = time.time()
     with _DISC_LOCK:
+        rev = _AGENTS_REV
         cached = _DISC_CACHE["data"]
         if not force and cached is not None and nowts - _DISC_CACHE["at"] < _DISC_TTL:
             return copy.deepcopy(cached)
@@ -836,8 +880,9 @@ def discover_agents(force=False):
             for k, v in _dir_command_map(d).items():
                 if k not in index:
                     index[k] = (v, src)
-    agents = {a["id"]: a for a in CFG["agents"]}
-    custom = load_agents_custom()
+    with LOCK:
+        agents = dict(AGENT_MAP)
+        custom = load_agents_custom()
     disabled = set(custom.get("disabled") or [])
     rows = []
     for p in AGENT_PRESETS:
@@ -873,13 +918,17 @@ def discover_agents(force=False):
     data = {
         "scanned_at": nowts, "ttl_sec": _DISC_TTL,
         "path_dirs": len(path_dirs), "extra_dirs": extra, "counts": counts, "presets": rows,
+        "disabled_agents": [
+            {"id": a["id"], "name": a["name"], "badge": a["badge"], "color": a["color"]}
+            for a in _base_agents() + custom["agents"] if a["id"] in disabled],
         "custom_agents": [{"id": a["id"], "name": a.get("name", a["id"]),
                            "badge": a.get("badge", "?"), "color": a.get("color", "#38bdf8"),
                            "disabled": a["id"] in disabled,
                            "cmd": (a.get("cmd_prefix") or [""])[0]} for a in custom["agents"]],
     }
     with _DISC_LOCK:
-        _DISC_CACHE.update(at=nowts, data=data)
+        if rev == _AGENTS_REV:
+            _DISC_CACHE.update(at=nowts, data=data)
     return copy.deepcopy(data)
 
 
@@ -910,6 +959,8 @@ def add_preset_agent(preset_id):
         if row and row.get("path") and Path(row["path"]).is_file():
             exe = row["path"]
     a = _preset_agent_def(p, exe)
+    if not cli_available(a):
+        return None, "找不到 CLI，请重新探测或指定有效路径", 400
     custom["agents"].append(a)
     custom["disabled"] = [x for x in custom["disabled"] if x != a["id"]]
     save_agents_custom(custom)
@@ -941,14 +992,23 @@ def remove_custom_agent(aid):
     if busy:
         return None, "该 Agent 正在处理 %s，请等任务结束后再删除" % busy, 409
     agents, base_ids, custom_ids, disabled = _merged_agents()
-    if len(agents) - 1 < 2:
+    if aid not in disabled and len(agents) <= 2:
         return None, "至少保留 2 位启用中的 Agent，才能维持环形互审", 400
     custom["agents"] = [a for a in custom["agents"] if a["id"] != aid]
     custom["disabled"] = [x for x in custom["disabled"] if x != aid]
-    save_agents_custom(custom)
-    AGENT_RUNTIME.pop(aid, None)
-    for k in [k for k in _CAP_CACHE if k[1] == aid]:
-        _CAP_CACHE.pop(k, None)
+    local = load_agents_local()
+    previous = local.pop(aid, None)
+    if previous is not None:
+        save_agents_local(local)
+    try:
+        save_agents_custom(custom)
+    except LocalConfigError:
+        if previous is not None:
+            local[aid] = previous
+            save_agents_local(local)
+        raise
+    with RUNTIME_LOCK:
+        AGENT_RUNTIME.pop(aid, None)
     reload_agents("删除 Agent " + aid)
     return {"id": aid}, "", 200
 
@@ -1161,13 +1221,34 @@ def _apply_changes(rec):
 
 
 def _records(path):
-    if path.exists():
-        with path.open(encoding="utf-8") as stream:
-            for line in stream:
-                try:
-                    yield json.loads(line)
-                except json.JSONDecodeError:
-                    continue
+    if not path.exists():
+        return
+    with path.open("rb") as stream:
+        for line_no, raw in enumerate(stream, 1):
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw.decode("utf-8"))
+                if not isinstance(rec, dict):
+                    raise ValueError("记录应为对象")
+                if path in (LEDGER_PATH, BRIEF_PATH):
+                    if not all(isinstance(rec.get(k), str) and rec[k] for k in ("event", "task_id", "ts")):
+                        raise ValueError("缺少事件标识或时间")
+                    d = rec.get("data")
+                    if not isinstance(d, dict):
+                        raise ValueError("事件数据无效")
+                    required = {"TASK_CREATED": "title", "HUMAN_DECISION": "status"}.get(rec["event"])
+                    if required and not isinstance(d.get(required), str):
+                        raise ValueError("缺少 " + required)
+                    slots = d.get("race_slots", [])
+                    if not isinstance(slots, list) or not all(isinstance(x, dict) for x in slots):
+                        raise ValueError("竞速槽格式错误")
+                elif path == CHAT_PATH and not isinstance(rec.get("text"), str):
+                    raise ValueError("消息缺少正文")
+            except (ValueError, RecursionError) as exc:
+                print(f"跳过损坏记录 {path.name}:{line_no} ({exc})", file=sys.stderr)
+                continue
+            yield rec
 
 
 def replay():
@@ -1340,22 +1421,29 @@ def load_local_env():
 
 
 def load_agents_local():
-    """本机逐 Agent 覆盖配置（key/base/model），不写入 config.json。"""
-    if AGENTS_LOCAL_PATH.exists():
-        try:
-            d = json.loads(AGENTS_LOCAL_PATH.read_text(encoding="utf-8"))
-            return d if isinstance(d, dict) else {}
-        except Exception:
-            return {}
-    return {}
+    data = _local_object(AGENTS_LOCAL_PATH, {})
+    if not all(isinstance(v, dict) and all(isinstance(v.get(k, ""), str)
+                                           for k in ("key", "base", "model")) for v in data.values()):
+        raise LocalConfigError("agents.local.json 的成员配置无效")
+    return data
+
+
+def _save_member(member, original, updated):
+    """调用方持有 LOCK。慢请求完成后比较原快照，保留其他成员的并发更新。"""
+    aid = member["id"]
+    data = load_agents_local()
+    if AGENT_MAP.get(aid) is not member or data.get(aid, {}) != original:
+        return False
+    if updated is None:
+        data.pop(aid, None)
+    else:
+        data[aid] = updated
+    save_agents_local(data)
+    return True
 
 
 def save_agents_local(data):
-    AGENTS_LOCAL_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        AGENTS_LOCAL_PATH.chmod(0o600)
-    except Exception:
-        pass
+    _save_local(AGENTS_LOCAL_PATH, data)
     invalidate_keys()
 
 
@@ -1387,7 +1475,12 @@ def all_local_keys():
         sig = _keys_sig()
         if _KEYS_CACHE["sig"] != sig:
             keys = {load_local_env().get("WORKBENCH_API_KEY", "")}
-            for ov in load_agents_local().values():
+            try:
+                overrides = load_agents_local()
+            except LocalConfigError:
+                # 文件异常时仍用上一份脱敏表保护日志，配置读写和派单仍会报错。
+                return list(_KEYS_CACHE["keys"]) + [k for k in keys if k]
+            for ov in overrides.values():
                 if isinstance(ov, dict) and ov.get("key"):
                     keys.add(ov["key"])
             _KEYS_CACHE.update(sig=sig, keys=[k for k in keys if k])
@@ -1559,6 +1652,12 @@ def cli_login_command():
     return ""
 
 
+def cli_available(agent):
+    pre = agent.get("cmd_prefix") or []
+    targets = pre[:2] if agent.get("id") == "codebuddy" else pre[:1]
+    return bool(targets) and all(Path(x).is_file() or shutil.which(x) for x in targets)
+
+
 def cli_readiness():
     """只读汇总 CLI 直连三步就绪状态；不执行 CLI、不读注册表、不碰安全中心。"""
     st = load_cli_state()
@@ -1566,9 +1665,8 @@ def cli_readiness():
     agents = []
     for a in CFG["agents"]:
         pre = a.get("cmd_prefix", [])
-        targets = pre[:2] if a["id"] == "codebuddy" and len(pre) >= 2 else pre[:1]
         agents.append({"id": a["id"], "name": a["name"],
-                       "exe_ok": bool(pre) and all(Path(x).exists() or bool(shutil.which(x)) for x in targets),
+                       "exe_ok": cli_available(a),
                        "exe": pre[0] if pre else ""})
     steps = [
         {"key": "reg_allowed", "done": bool(st.get("reg_allowed")),
@@ -1792,7 +1890,7 @@ def agent_ready(aid, *, config=None, local=None):
     if not a:
         return False
     if CFG.get("backend") == "cli":
-        return bool(a.get("cmd_prefix"))
+        return cli_available(a)
     c = config if config is not None else effective_api_config(aid, local=local)
     if not c.get("key"):
         return False
@@ -1851,7 +1949,7 @@ def agent_ready_note(aid, *, ready=None):
     if ready:
         return "已就绪"
     if CFG.get("backend") == "cli":
-        return "CLI 通道：无对应命令"
+        return "CLI 通道：命令未配置或程序不存在"
     if a.get("requires_own_api"):
         if a.get("free_tier"):
             return "待接入：方舟免费额度，领免费 Key 即用（不收费）"
@@ -3265,7 +3363,7 @@ def _mcp_stdio(server, steps):
                context={**_diag, "error": redact(str(ex)[:200])})
         return [], "启动 MCP 失败：" + redact(str(ex)[:200])
     q = queue.Queue()
-    _diag_io = {"stdout_eof": False, "stderr_bytes": 0, "stderr_tail": "", "stderr_last": time.time()}
+    _diag_io = {"stdout_eof": False, "stderr_bytes": 0, "stderr_tail": b"", "stderr_last": time.time()}
 
     def _reader():
         try:
@@ -3280,14 +3378,15 @@ def _mcp_stdio(server, steps):
     def _stderr_drain():
         """持续排空 stderr，只保留末 4KiB 有界缓冲；排空会改变背压，故须记录字节数备查。"""
         try:
-            for line in p.stderr:
-                _diag_io["stderr_bytes"] += len(line)
-                _diag_io["stderr_tail"] = (_diag_io["stderr_tail"] + line)[-4096:]
+            while chunk := p.stderr.buffer.read1(4096):
+                _diag_io["stderr_bytes"] += len(chunk)
+                _diag_io["stderr_tail"] = (_diag_io["stderr_tail"] + chunk)[-4096:]
                 _diag_io["stderr_last"] = time.time()
         except Exception:
             pass
 
-    threading.Thread(target=_reader, daemon=True).start()
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
     _diag_stderr_thread = threading.Thread(target=_stderr_drain, daemon=True)
     _diag_stderr_thread.start()
     results, err = [], ""
@@ -3359,17 +3458,20 @@ def _mcp_stdio(server, steps):
             _diag_poll = p.poll()
         except Exception:
             _diag_poll = None
-        _diag_snapshot = {"method": cur_method, "pid": p.pid,
-                          "poll_before_cleanup": _diag_poll,
-                          "elapsed_ms": int((time.perf_counter() - _diag_t0) * 1000),
-                          "stdout_eof": _diag_io["stdout_eof"],
-                          "stderr_bytes": _diag_io["stderr_bytes"],
-                          "stderr_tail": sanitize(_diag_io["stderr_tail"][-400:], 400),
-                          "error": err or ""}
-        ai_log("WARN" if err else "INFO", "MCP_STDIO_DIAG",
-               result="ERR" if err else "OK",
-               summary="MCP stdio 清理前诊断快照" + ("（首错：" + str(err)[:120] + "）" if err else ""),
-               context={**_diag, **_diag_snapshot})
+        try:
+            _diag_snapshot = {"method": cur_method, "pid": p.pid,
+                              "poll_before_cleanup": _diag_poll,
+                              "elapsed_ms": int((time.perf_counter() - _diag_t0) * 1000),
+                              "stdout_eof": _diag_io["stdout_eof"],
+                              "stderr_bytes": _diag_io["stderr_bytes"],
+                              "stderr_tail": sanitize(_diag_io["stderr_tail"].decode("utf-8", "replace")[-400:], 400),
+                              "error": err or ""}
+            ai_log("WARN" if err else "INFO", "MCP_STDIO_DIAG",
+                   result="ERR" if err else "OK",
+                   summary="MCP stdio 清理前诊断快照" + ("（首错：" + str(err)[:120] + "）" if err else ""),
+                   context={**_diag, **_diag_snapshot})
+        except (OSError, LocalConfigError) as exc:
+            print(f"MCP 诊断记录失败：{exc}", file=sys.stderr)
         try:
             p.stdin.close()
         except Exception:
@@ -3383,9 +3485,14 @@ def _mcp_stdio(server, steps):
         except Exception:
             try:
                 p.kill()
-            except Exception:
+                p.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
-        ai_log("INFO", "MCP_STDIO_DIAG", result="CLEANED",
+        for thread, pipe in ((reader, p.stdout), (_diag_stderr_thread, p.stderr)):
+            thread.join(timeout=0.1)
+            if not thread.is_alive():
+                pipe.close()
+        ai_log("INFO", "MCP_STDIO_DIAG", result="CLEANED" if p.poll() is not None else "CLEANUP_PENDING",
                summary="MCP stdio 清理后状态（仅备查，不覆盖原始值）",
                context={"pid": p.pid, "poll_after_cleanup": p.poll(),
                         "stderr_bytes": _diag_io["stderr_bytes"]})
@@ -4192,6 +4299,8 @@ def _has_model(paths):
 
 def _try_native_repair(tid, agent, prompt, receipts, trace, alive, previous=None):
     """仅由原执行者根据原始任务给出参数；协助者不能注入代码或改任务。"""
+    if len(trace) >= MAX_TOOL_STEPS:
+        return None
     if not alive() or SHUTTING_DOWN or not _freecad_python() or not TOOLS_ENABLED:
         return None
     spec = next(s for s in TOOL_SPECS if s["name"] == "local_model")
@@ -4219,6 +4328,9 @@ def _try_native_repair(tid, agent, prompt, receipts, trace, alive, previous=None
 def _repair_execution(tid, agent, prompt, receipts, trace, alive, error, attempted):
     aid = agent["id"]
     task = TASKS[tid]
+    # 自修使用同一工具预算。生成模型无法补齐未交付的其他文件。
+    if len(trace) >= MAX_TOOL_STEPS or attempted.get("_pending_files"):
+        return None
     can_model = (CFG.get("backend") == "api" and TOOLS_ENABLED and _needs_model(task)
                  and not _has_model(receipts) and not any("local_model" in x for x in trace)
                  and not any("mcp_call" in x and not x.endswith("/tools/list") for x in trace)
@@ -4264,6 +4376,7 @@ def execute_with_tools(tid, agent, prompt, *, review=False, receipts=None, alive
             {"role": "user", "content": prompt if review else prompt[:12000]}]
     failed_delivery = {}
     failed_mcp = {}
+    seen_models = set()
     attempted = {} if attempted is None else attempted
     for step in range(MAX_TOOL_STEPS + 1):
         if alive and not alive():
@@ -4276,7 +4389,7 @@ def execute_with_tools(tid, agent, prompt, *, review=False, receipts=None, alive
             if failed_mcp and not receipts and not review and not re.search("诊断|排查|仅分析", task["title"]):
                 return 1, "", "MCP 未恢复：" + next(iter(failed_mcp.values()))
             if failed_delivery:
-                return 1, "", "交付工具失败且未重试成功：" + "；".join(k + " " + v for k, v in failed_delivery.items())
+                return 1, "", "交付工具失败且未重试成功：" + "；".join(" ".join(k) + " " + v for k, v in failed_delivery.items())
             return 0, text.strip(), ""
         if step == MAX_TOOL_STEPS:
             return 1, "", "超过工具调用上限，未生成最终结果"
@@ -4287,8 +4400,11 @@ def execute_with_tools(tid, agent, prompt, *, review=False, receipts=None, alive
             return 1, "", "该轮任务已失效"
         if not review and step == 0:
             msgs[0]["content"] = prefix + shared_context_block(task, full=False, agent_id=aid)
-        if name == "local_model" and attempted.get(name) == args:
-            return 1, "", "local_model 已尝试相同参数，停止重复操作"
+        if name == "local_model":
+            model_key = json.dumps(args, ensure_ascii=False, sort_keys=True)
+            if model_key in seen_models or attempted.get(name) == args:
+                return 1, "", "local_model 已尝试相同参数，停止重复操作"
+            seen_models.add(model_key)
         if name == "mcp_call":
             signature = json.dumps(args, ensure_ascii=False, sort_keys=True)
             if signature in failed_mcp:
@@ -4296,18 +4412,18 @@ def execute_with_tools(tid, agent, prompt, *, review=False, receipts=None, alive
         attempted[name] = args
         ok, result = execute_tool(name, args, tid, aid, receipts=receipts)
         if name == "mcp_call":
-            if ok and args.get("tool_name"):
-                failed_mcp.clear()
-            elif not ok:
+            if not ok:
                 failed_mcp[signature] = short_line(result, 180)
                 result += "。不要原样重试。符合本机建模条件时改用 local_model；未知写入状态先核对文件。"
-        if ok and name == "local_model":
-            failed_mcp.clear()
         if name in ("write_artifact", "register_artifact", "local_model"):
+            # 不同文件的结果独立结算，同一目标重试成功才可清除。
+            target = args.get("kind") if name == "local_model" else args.get("path")
+            key = (name, str(target or ""))
             if ok:
-                failed_delivery.pop(name, None)
+                failed_delivery.pop(key, None)
             else:
-                failed_delivery[name] = short_line(result, 200)
+                failed_delivery[key] = short_line(result, 200)
+            attempted["_pending_files"] = any(k[0] != "local_model" for k in failed_delivery)
         if trace is not None:
             label = name
             if name == "read_skill":
@@ -4728,17 +4844,33 @@ def resume_brief_by_task(tid, act):
         log_brief("BRIEF_STATUS", bid, {"status": "RUNNING", "reason": "已逐项处理阻塞任务"})
 
 
+def parse_mentions(text):
+    """按最长完整名称匹配。歧义同名保留多个 ID，禁止误派。"""
+    aliases = {}
+    for a in CFG["agents"]:
+        for alias in (a["id"], a["name"]):
+            aliases.setdefault(alias.lower(), set()).add(a["id"])
+    if not aliases or "@" not in text:
+        return [], text
+    names = "|".join(map(re.escape, sorted(aliases, key=len, reverse=True)))
+    found = set()
+
+    def consume(match):
+        found.update(aliases.get(match[1].lower(), ()))
+        return ""
+
+    clean = re.sub(r"@(" + names + r")(?![A-Za-z0-9_-])", consume, text, flags=re.I)
+    return [a["id"] for a in CFG["agents"] if a["id"] in found], clean
+
+
 def at_dispatch_task(text, aid, topic="GLOBAL"):
     """群里 @ 点名派单：只认唯一且就绪的 Agent；同一句 60 秒内不重复，同题在途不重复。
     仅在点名派单时调用，聊天和审批互相独立。"""
-    clean = text
-    for a in CFG["agents"]:
-        for tag in ("@" + a["id"], "@" + a["name"]):
-            clean = re.sub(re.escape(tag), "", clean, flags=re.I)
+    _, clean = parse_mentions(text)
     clean = clean.strip(" ：:，,、\n\t")
     if len(clean) < 4:
         return None
-    title = re.split(r"[。；;\n]", clean, 1)[0].strip()[:60] or clean[:60]
+    title = re.split(r"[。；;\n]", clean, maxsplit=1)[0].strip()[:60] or clean[:60]
     sig = hashlib.sha256((aid + ":" + topic + ":" + clean.lower()).encode("utf-8")).hexdigest()[:16]
     nowts = time.time()
     with _AT_MEMO_LOCK:
@@ -5232,21 +5364,30 @@ def run_action(act):
     return None
 
 
+def _dispatch_tick():
+    actions = []
+    with LOCK:
+        if not PAUSED and (_ACTIVE or _OPEN_BRIEFS):
+            actions = collect_brief_actions() + collect_stall_actions() + collect_dispatch_actions()
+    for act in actions:
+        with LOCK:
+            if PAUSED:
+                break
+            spec = run_action(act)
+        if spec:
+            spawn(spec[0], *spec[1])
+
+
 def tick():
     """调度主循环：锁内只做判定与收集，锁外逐动作短锁落盘并起线程，避免长时间持锁写盘堵住看板。"""
     while not SHUTTING_DOWN:
         _WAKE.clear()
-        actions = []
-        with LOCK:
-            if not PAUSED and (_ACTIVE or _OPEN_BRIEFS):
-                actions = collect_brief_actions() + collect_stall_actions() + collect_dispatch_actions()
-        for act in actions:
-            with LOCK:
-                if PAUSED:
-                    break
-                spec = run_action(act)
-            if spec:
-                spawn(spec[0], *spec[1])
+        try:
+            _dispatch_tick()
+        except LocalConfigError as exc:
+            print(f"本轮派单暂停，等待配置恢复：{exc}", file=sys.stderr)
+            _WAKE.wait(30)
+            continue
         # 额度查询低频扫描（≥10 分钟一次/线路，由 quota_probe 自身节流）
         if QUOTA_AWARE and time.time() - _NEXT_QUOTA_SCAN[0] >= 30:
             _NEXT_QUOTA_SCAN[0] = time.time()
@@ -5312,6 +5453,22 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def do_GET(self):
+        try:
+            # 首次乐观读取。并发热更新时仅与成员变更互斥，调度仍可运行。
+            with LOCK:
+                rev = _AGENTS_REV
+            result = self._get_once(rev)
+            if result is False:
+                with _MEMBERS_LOCK:
+                    result = self._get_once(_AGENTS_REV)
+            if result is False:
+                return self._send(409, {"error": "成员正在更新，请刷新重试"})
+            if isinstance(result, tuple):
+                return self._send(*result)
+        except LocalConfigError as exc:
+            self._send(503, {"error": str(exc)})
+
+    def _get_once(self, rev):
         if not self._local_request():
             return self._send(403, {"error": "仅允许本机同源访问"})
         path = urlparse(self.path).path
@@ -5348,7 +5505,7 @@ class Handler(BaseHTTPRequestHandler):
                     "quota": {k: v for k, v in (local.get(a["id"]) or {}).items()
                               if isinstance(v, str) and k.startswith("quota_") and k != "quota_checked_at"},
                 }
-            self._send(200, {
+            payload = {
                 "backend": CFG.get("backend", "cli"),
                 "switches": {"quota_aware": QUOTA_AWARE, "worktree_enabled": WORKTREE_ENABLED,
                              "race_enabled": RACE_ENABLED},
@@ -5360,20 +5517,31 @@ class Handler(BaseHTTPRequestHandler):
                 "key_tail": ("****" + env["WORKBENCH_API_KEY"][-4:]) if len(env.get("WORKBENCH_API_KEY", "")) >= 4 else "",
                 "agents": agents_info,
                 "discover": discover_agents(),
-            })
+            }
+            with LOCK:
+                if rev != _AGENTS_REV:
+                    return False
+            return 200, payload
         elif path == "/api/agents/discover":
             q = parse_qs(urlparse(self.path).query)
             force = q.get("refresh", ["0"])[0] in ("1", "true")
-            self._send(200, discover_agents(force=force))
+            result = discover_agents(force=force)
+            with LOCK:
+                if rev != _AGENTS_REV:
+                    return False
+            return 200, result
         elif path == "/api/cli/status":
             self._send(200, cli_readiness())
         elif path == "/api/state":
             q = parse_qs(urlparse(self.path).query)
             since = q.get("since", [None])[0]
             board = q.get("view") == ["board"]
-            stamp = (_BOOT + ":" if board else "") + state_stamp()
+            with LOCK:
+                if rev != _AGENTS_REV:
+                    return False
+                stamp = (_BOOT + ":" if board else "") + state_stamp()
             if since and since == stamp:
-                return self._send(200, {"unchanged": True, "stamp": stamp})
+                return 200, {"unchanged": True, "stamp": stamp}
             # 每次完整响应使用同一份本地配置，磁盘扫描放在调度锁外。
             env = load_local_env()
             local = load_agents_local()
@@ -5389,13 +5557,15 @@ class Handler(BaseHTTPRequestHandler):
                     free_tier=bool(a.get("free_tier")),
                     skills=len(agent_skills(aid)), mcp=len(agent_mcp(aid))))
             with LOCK:
+                if rev != _AGENTS_REV:
+                    return False
                 payload = {
                     "live": LIVE, "paused": PAUSED, "max_rounds": MAX_ROUNDS,
                     "stamp": stamp,
                     "log_count": LOG_SEQ,
                     "backend": CFG.get("backend", "cli"),
                     "configured": bool(env.get("WORKBENCH_API_KEY")),
-                    "ring": RING, "busy": BUSY,
+                    "ring": RING, "busy": BUSY.copy(),
                     "runtime": runtime_snapshot(), "quota_aware": QUOTA_AWARE,
                     "worktree_enabled": WORKTREE_ENABLED, "race_enabled": RACE_ENABLED,
                     "at_dispatch_enabled": AT_DISPATCH_ENABLED,
@@ -5419,7 +5589,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "race_winner", "diff_stat", "review", "checks", "dispatch_reason")
                         payload["archive"] = [{k: t[k] for k in fields if t.get(k)}
                                               for key, t in TASKS.items() if key not in _ACTIVE]
-            self._send(200, payload)
+            return 200, payload
         elif path in ("/api/logs", "/logs/download"):
             q = parse_qs(urlparse(self.path).query)
             try:
@@ -5480,6 +5650,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        try:
+            return self._post()
+        except LocalConfigError as exc:
+            self._send(503, {"error": str(exc)})
+
+    def _post(self):
         global PAUSED, AUTO_CLOSE, BROWSER_SEEN
         path = urlparse(self.path).path
         if not self._local_request():
@@ -5519,8 +5695,9 @@ class Handler(BaseHTTPRequestHandler):
             scope = str(body.get("scope", "global"))
             aid = str(body.get("agent_id", ""))
             if scope in ("add_agent", "remove_agent", "toggle_agent"):
-                res, err, code = None, "", 400
-                with LOCK:
+                if scope == "toggle_agent" and not isinstance(body.get("enabled"), bool):
+                    return self._send(400, {"error": "enabled 必须为布尔值"})
+                with _MEMBERS_LOCK, LOCK:
                     if scope == "add_agent":
                         if body.get("preset_id") and not body.get("id"):
                             res, err, code = add_preset_agent(str(body.get("preset_id") or ""))
@@ -5529,17 +5706,18 @@ class Handler(BaseHTTPRequestHandler):
                     elif scope == "remove_agent":
                         res, err, code = remove_custom_agent(aid)
                     else:
-                        res, err, code = toggle_agent(aid, bool(body.get("enabled")))
+                        res, err, code = toggle_agent(aid, body["enabled"])
                 if err:
                     return self._send(code, {"error": err})
                 return self._send(200, {"ok": True, "agent": res, "discover": discover_agents()})
-            if scope in ("agent", "quota", "clear_agent") and aid not in AGENT_MAP:
-                return self._send(400, {"error": "未知的 Agent"})
+            if scope in ("agent", "quota", "clear_agent"):
+                with LOCK:
+                    member = AGENT_MAP.get(aid)
+                    if member is None:
+                        return self._send(400, {"error": "未知的 Agent"})
+                    original = load_agents_local().get(aid) or {}
             if scope == "quota":
-                data = load_agents_local()
-                ov = data.get(aid) or {}
-                if not isinstance(ov, dict):
-                    ov = {}
+                ov = original.copy()
                 for k in ("quota_url", "quota_ratio_path", "quota_remaining_path", "quota_total_path"):
                     if k not in body:
                         continue
@@ -5552,26 +5730,25 @@ class Handler(BaseHTTPRequestHandler):
                     _, e = _safe_url(ov["quota_url"])
                     if e:
                         return self._send(400, {"error": "额度查询地址不合法：" + e})
-                data[aid] = ov
-                save_agents_local(data)
-                with RUNTIME_LOCK:
-                    rt = runtime_of(aid)
-                    rt["quota_checked_at"] = 0.0
-                    rt["quota_remaining_ratio"] = None
+                with LOCK:
+                    if not _save_member(member, original, ov):
+                        return self._send(409, {"error": "成员配置已变化，请刷新重试"})
+                    with RUNTIME_LOCK:
+                        rt = runtime_of(aid)
+                        rt["quota_checked_at"] = 0.0
+                        rt["quota_remaining_ratio"] = None
                 ai_log("INFO", "QUOTA_CONFIG", agent=aid, result="OK",
                        summary="额度查询配置已更新", context={"has_url": bool(ov.get("quota_url"))})
                 self._send(200, {"ok": True, "agent_id": aid, "quota": {
                     k: v for k, v in ov.items() if k.startswith("quota_")}})
                 return
             if scope == "clear_agent":
-                data = load_agents_local()
-                data.pop(aid, None)
-                save_agents_local(data)
+                with LOCK:
+                    if not _save_member(member, original, None):
+                        return self._send(409, {"error": "成员配置已变化，请刷新重试"})
                 return self._send(200, {"ok": True, "agent_id": aid, "reset": True})
             if scope == "agent":
-                now_ov = load_agents_local().get(aid) or {}
-                if not isinstance(now_ov, dict):
-                    now_ov = {}
+                now_ov = original.copy()
                 key = str(body.get("key", "")).strip() or now_ov.get("key", "")
                 base = str(body.get("base", "")).strip().rstrip("/") or now_ov.get("base", "")
                 model = str(body.get("model", "")).strip() or now_ov.get("model", "")
@@ -5579,13 +5756,13 @@ class Handler(BaseHTTPRequestHandler):
                 eff_key = key or env.get("WORKBENCH_API_KEY", "")
                 eff_base = base or env.get("WORKBENCH_API_BASE", "https://api.deepseek.com/v1")
                 eff_model = model or env.get("WORKBENCH_API_MODEL", "deepseek-chat")
-                if AGENT_MAP[aid].get("free_tier"):
+                if member.get("free_tier"):
                     # 免费额度线路：只粘贴免费 Key 也能一键接入，其余自动沿用方舟默认值
                     base = base or "https://ark.cn-beijing.volces.com/api/v3"
                     model = model or "doubao-seed-2-2-turbo-261215"
-                if AGENT_MAP[aid].get("requires_own_api") and not key:
+                if member.get("requires_own_api") and not key:
                     msg = ("豆包走方舟免费额度：请粘贴免费申请的 ARK_API_KEY（Key 免费、不绑卡、额度内不收费），不能沿用共用 Key 冒充"
-                           if AGENT_MAP[aid].get("free_tier") else
+                           if member.get("free_tier") else
                            "该 Agent 需要专属线路与 Key：请填写接口地址与 API Key，不能沿用共用通道冒充")
                     return self._send(400, {"error": msg})
                 if not eff_key or not eff_base.startswith("http"):
@@ -5596,10 +5773,9 @@ class Handler(BaseHTTPRequestHandler):
                 now_ov["key"] = key
                 now_ov["base"] = base
                 now_ov["model"] = model
-                data = load_agents_local()
-                data[aid] = now_ov
-                save_agents_local(data)
                 with LOCK:
+                    if not _save_member(member, original, now_ov):
+                        return self._send(409, {"error": "测试期间成员配置已变化，请刷新重试"})
                     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
                     cfg["backend"] = "api"
                     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -5775,11 +5951,7 @@ class Handler(BaseHTTPRequestHandler):
                 text = str(body.get("text", "")).strip()
                 if not text:
                     return self._send(400, {"error": "text required"})
-                mentions = []
-                low = text.lower()
-                for a in CFG["agents"]:
-                    if ("@" + a["id"]) in low or ("@" + a["name"].lower()) in low:
-                        mentions.append(a["id"])
+                mentions, _ = parse_mentions(text)
                 tid = body.get("task_id") or "GLOBAL"
                 if not isinstance(tid, str) or (tid != "GLOBAL" and tid not in TASKS and tid not in BRIEFS):
                     return self._send(404, {"error": "话题不存在，请刷新后重试"})
