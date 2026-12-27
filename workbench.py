@@ -5094,6 +5094,7 @@ def plan_prompt(text, answer="", bid=""):
         '"acceptance": "可检查的验收标准", "depends_on": [], "priority": "normal", "kind": ""}]}\n'
         "规则：\n"
         "1. 拆成 1~5 个可由单个 Agent 一次完成并交付可核验结果的子任务，不要自己写答案。\n"
+        "1a. 先生明确指定某 Agent（ID 或名称）担任某角色（如艺术总监、审核官）时，该角色对应的子任务 assignee 必须填该 Agent 的 ID，不要留空交给轮询。\n"
         "1b. depends_on 填前面子任务的序号（从 1 开始，如 [1] 表示等第 1 项通过互审后再做）；无依赖填 []。priority 填 critical/high/normal/low。\n"
         "2. 需求有歧义、缺关键参数（目标/范围/格式/口径）或互相矛盾时，need_clarification 设 true，questions 写要问先生的问题，tasks 留空。\n"
         "3. 只要涉及对外发送/公开部署/删除个人文件/花钱/使用私密凭证，就在 risk_flags 里写明具体风险点，请先生确认后再执行。\n"
