@@ -5176,6 +5176,7 @@ def _bind_named_roles(brief_text, plan):
         for role, aid in bindings:
             if role in scope:
                 task["assignee"] = aid
+                task["_role_bound"] = aid
                 ai_log("INFO", "ROLE_BIND", None, agent=aid, result="OK",
                        summary="按简报指定绑定 %s：%s" % (role, str(task.get("title") or "")[:60]),
                        context={"role": role, "agent_id": aid})
@@ -5349,6 +5350,8 @@ def do_decompose(bid):
             d = {"title": x["title"], "description": x["description"],
                  "suggested": x.get("assignee"), "brief_id": bid,
                  "deps": deps, "priority": x.get("priority", "normal")}
+            if x.get("_role_bound"):
+                d["assignee"] = x["_role_bound"]
             if WORKTREE_ENABLED:
                 d["kind"] = x.get("kind", "")
             if RACE_ENABLED:
