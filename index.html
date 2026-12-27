@@ -95,14 +95,6 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:#3b82f6}
 .chatpanel{margin-top:14px}
 .hsw{display:flex;gap:4px;align-items:center;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap}
 .hsw input{accent-color:var(--blue)}
-.dbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:0 0 10px;padding:8px 10px;background:#0e1420;border:1px solid var(--line);border-radius:8px}
-.dbar label{display:flex;gap:4px;align-items:center;cursor:pointer;white-space:nowrap}
-.dbar .dbadge{font-weight:600;color:#f472b6}
-.dbar .dbstate{color:var(--green)}
-.dbar .dbstate.off{color:var(--amber)}
-.dbar input[type=text]{flex:1;min-width:130px;background:var(--panel2);border:1px solid var(--line);color:var(--tx);border-radius:6px;padding:5px 8px;font-size:12px}
-.dbar button{padding:4px 9px;font-size:12px;border-radius:6px}
-.dbar .dmsg{flex-basis:100%;font-size:11px;color:var(--blue)}
 .chatlist{height:clamp(250px,37vh,520px);overflow:auto;background:#0e1420;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
 .chathint{display:none;font-size:12px;padding:8px 11px;border-radius:8px;margin-bottom:10px;border:1px solid #f59e0b;color:#fcd34d;background:#2a1e0b}
 .chathint.waiting{display:block}
@@ -180,7 +172,7 @@ header a:hover{background:var(--panel2);border-radius:6px}
 @media(max-width:640px){.wrap{padding:12px}header{gap:7px}header .spacer{display:none}header a{margin-left:auto}button{min-height:34px}h1{font-size:17px}}
 
 .wrap{padding:16px 22px 30px;max-width:1580px}
-.hsw,.dbar label{margin:0}
+.hsw{margin:0}
 .acard,.panel,.arts{border-radius:11px}
 .ab,.mav{width:32px;height:32px;flex:none;font-size:11px;font-weight:750;border-radius:9px}
 .atop{gap:7px;flex-wrap:wrap}
@@ -219,12 +211,6 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
 .feedlist,.lrow,.gate,.tmeta,.chip{overflow-wrap:anywhere}
 .chatpanel{margin-top:12px}
 .chatbar select{width:min(340px,65%);margin-left:auto;padding:5px 8px;font-size:12px}
-.bridge{font-size:12px;color:var(--muted);margin:0 0 9px}
-.bridge summary{width:fit-content}
-.dbstate{margin-left:6px;color:var(--green)}
-.dbstate.off{color:var(--muted)}
-.dbstate.auto{color:var(--amber);font-weight:600}
-.dbar{margin:7px 0 0}
 .chatlist{padding:0 14px}
 .msg{gap:11px;padding:11px 0;border-color:#223048}
 .msg .mhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:3px;color:var(--muted);font-size:12px}
@@ -246,7 +232,7 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
   <h1>Agent 工作台</h1>
   <span id="mode" class="badge dry">DRY-RUN</span>
   <span class="spacer"></span>
-  <label class="hsw" title="关闭看板窗口后自动停止服务并释放端口、线程与剪贴板"><input type="checkbox" id="autoClose"> 关页即停服</label>
+  <label class="hsw" title="关闭看板窗口后自动停止服务并释放端口与线程"><input type="checkbox" id="autoClose"> 关页即停服</label>
   <button id="btnLogs">AI 日志</button>
   <a href="/setup">配置</a>
   <button id="btnDemo">示例任务</button>
@@ -330,16 +316,6 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
     <select id="chatFilter" aria-label="筛选群聊话题"><option value="">全部话题</option></select>
   </div>
   <div class="chathint" id="chatHint"></div>
-  <details class="bridge"><summary>豆包桌面版 <span class="dbstate" id="dbWindow">检测中</span></summary>
-  <div class="dbar" id="desktopBar">
-    <label><input type="checkbox" id="dbCapture"> 自动收回答</label>
-    <label><input type="checkbox" id="dbAutoSend"> 自动发到豆包</label>
-    <button type="button" id="dbCopy">复制给豆包</button>
-    <button type="button" id="dbSend">发到豆包</button>
-    <input type="text" id="dbAnswer" placeholder="粘贴豆包回答（手动回灌）">
-    <button type="button" id="dbIngest">回灌群聊</button>
-    <span class="dmsg" role="status" id="dbMsg"></span>
-  </div></details>
   <div class="chatlist" id="chatlist" tabindex="0" aria-label="群聊消息"></div>
   <form class="chatcomposer" id="chatForm">
     <input aria-label="群聊消息内容" id="chatText" placeholder="补充背景，审批请用任务卡" autocomplete="off">
@@ -426,7 +402,7 @@ function renderAgents() {
     const t = cur ? tasksById.get(cur) : null;
     const b = cur && cur.startsWith("B-") ? (state.briefs || []).find(x => x.id === cur) : null;
     let st = "空闲", cls = "ast";
-    if (!a.ready) { st = a.free_tier && (state.desktop || {}).window_found ? "桌面版群聊中" : "待接入"; cls = "ast wait"; }
+    if (!a.ready) { st = "待接入"; cls = "ast wait"; }
     else if (b) { st = "拆解需求中 · " + b.id.slice(-4); cls = "ast busy"; }
     else if (t && t.status === "REVIEWING") { st = "审核中 · " + t.id.slice(-4); cls = "ast review"; }
     else if (t) { st = "执行中 · " + t.id.slice(-4); cls = "ast busy"; }
@@ -618,23 +594,6 @@ function renderChat() {
   if (nearBottom) list.scrollTop = list.scrollHeight;
 }
 
-function renderDesktop() {
-  const d = state.desktop || {};
-  const w = $("dbWindow");
-  if (!w) return;
-  w.textContent = d.window_found
-    ? (d.waiting ? "窗口就绪 · 等回答 " + (d.waiting_sec || 0) + "s" : "窗口就绪")
-    : "未找到豆包窗口";
-  if (d.auto_send) w.textContent += " · 自动发送已开启";
-  if (d.auto_capture) w.textContent += " · 自动收取已开启";
-  w.className = "dbstate" + (d.auto_send ? " auto" : d.window_found ? "" : " off");
-  if (d.waiting || d.last_error) $("desktopBar").closest("details").open = true;
-  $("dbCapture").checked = !!d.auto_capture;
-  $("dbAutoSend").checked = !!d.auto_send;
-  $("dbMsg").textContent = d.last_error ||
-    (d.waiting ? "在豆包里点「复制」，回答自动进群聊" : (d.last_reply ? "最近回答已回灌" : ""));
-}
-
 function render() {
   tasksById = new Map(state.tasks.map(t => [t.id, t]));
   agentsById = new Map(state.agents.map(a => [a.id, a]));
@@ -657,7 +616,7 @@ function render() {
     input.closest("label").style.display = enabled ? "" : "none";
     if (!enabled) input.checked = false;
   }
-  renderAgents(); renderStats(); renderGate(); renderCols(); renderFeed(); renderChat(); renderDesktop(); renderShared(); renderArtifacts(); renderAttachments();
+  renderAgents(); renderStats(); renderGate(); renderCols(); renderFeed(); renderChat(); renderShared(); renderArtifacts(); renderAttachments();
 }
 
 let refreshing = false, refreshPending = false;
@@ -845,30 +804,6 @@ document.querySelectorAll(".atbtn").forEach(b => b.addEventListener("click", () 
   el.focus();
 }));
 $("chatFilter").addEventListener("change", renderChat);
-
-async function dbPost(tail, body) {
-  try {
-    const r = await api("/api/doubao/desktop/" + tail, body || {});
-    $("dbMsg").textContent = r.error || (
-      r.sent ? "已发到豆包，等回答" :
-      tail === "send" ? "已复制到剪贴板，去豆包粘贴" :
-      tail === "answer" ? "已回灌群聊" :
-      tail === "cancel" ? "已取消等待" : "设置已保存");
-    refresh();
-  } catch (e) {
-    $("dbMsg").textContent = "桥接请求失败：" + e;
-  }
-}
-$("dbCapture").addEventListener("change", e => dbPost("toggle", {auto_capture: e.target.checked}));
-$("dbAutoSend").addEventListener("change", e => dbPost("toggle", {auto_send: e.target.checked}));
-$("dbCopy").addEventListener("click", () => dbPost("send", {mode: "copy"}));
-$("dbSend").addEventListener("click", () => dbPost("send", {mode: "send"}));
-$("dbIngest").addEventListener("click", () => {
-  const t = $("dbAnswer");
-  if (!t.value.trim()) { $("dbMsg").textContent = "先把豆包回答粘贴到左边输入框"; return; }
-  dbPost("answer", {text: t.value.trim()});
-  t.value = "";
-});
 
 $("sharedForm").addEventListener("submit", async e => {
   e.preventDefault();

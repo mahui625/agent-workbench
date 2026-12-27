@@ -46,7 +46,6 @@ import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request, urlopen
-import doubao_desktop as DD
 
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "config.json"
@@ -247,16 +246,12 @@ def _runtime_sig():
     return base if not _AGENTS_REV else base + "-a%d" % _AGENTS_REV
 
 
-def state_stamp(desktop=None):
-    """看板增量轮询版本号：覆盖事件、群聊、AI 日志、开关、桌面桥接与额度状态。"""
-    try:
-        d = DD.status() if desktop is None else desktop
-        db = (int(bool(d.get("waiting"))) << 1) | int(bool(d.get("window_found")))
-    except Exception:
-        db = 0
-    return "%d.%d.%d.%d.%d.%d.%d.%s" % (EVENT_SEQ, MSG_SEQ, LOG_SEQ,
-                                          int(bool(AUTO_CLOSE)), int(bool(PAUSED)), int(bool(LIVE)),
-                                          db, _runtime_sig())
+def state_stamp():
+    """看板增量轮询版本号：覆盖事件、群聊、AI 日志、开关与额度状态。
+    固定 8 段；第 7 段是已移除的豆包桌面桥接占位，恒为 0。"""
+    return "%d.%d.%d.%d.%d.%d.0.%s" % (EVENT_SEQ, MSG_SEQ, LOG_SEQ,
+                                        int(bool(AUTO_CLOSE)), int(bool(PAUSED)), int(bool(LIVE)),
+                                        _runtime_sig())
 
 
 def now():
@@ -309,26 +304,11 @@ def post_chat(sender, kind, task_id, text, mentions=None, role=None):
     return msg
 
 
-def desktop_reply(text, tid):
-    """豆包桌面版的回答回灌群聊（桥接层回调）。"""
-    return post_chat("doubao", "report", tid or "GLOBAL", text, [], role="豆包桌面版")
-
-
 def _recent(items, count):
     if count <= 0:
         return []
     with (DISK_LOCK if items is MESSAGES else LOCK):
         return list(islice(reversed(items), count))[::-1]
-
-
-def desktop_prompt_from_chat(lines=8):
-    """把群聊最近消息组装成给豆包桌面版的提示。"""
-    tail = _recent(MESSAGES, lines)
-    body = "\n".join("%s：%s" % (
-        AGENT_MAP.get(m.get("from"), {}).get("name", "先生" if m.get("from") == "human" else "调度器"),
-        (m.get("text") or "")[:300]) for m in tail)
-    return ("【工作台群聊·最近消息】\n" + body +
-            "\n\n请以「豆包」身份给群里一句到几句简洁、可直接使用的回复或结论；不要寒暄，不要复述上面内容。")
 
 
 def emit_chat(rec):
@@ -1600,7 +1580,7 @@ def cli_readiness():
          "why": "在终端运行该命令进入交互界面，输入 /login 登录一次；登录态属于先生的账号，工作台不代登、不保存凭据。"},
         {"key": "backend_cli", "done": backend == "cli",
          "label": "切到 CLI 后端",
-         "why": "切到 cli 后 do_execute 走 run_agent → build_cmd → 各 CLI 本体，原生 skill / MCP 由各自 CLI 加载；未配 CLI 命令的 Agent（如豆包）自动不参与派单与互审。"},
+         "why": "切到 cli 后 do_execute 走 run_agent → build_cmd → 各 CLI 本体，原生 skill / MCP 由各自 CLI 加载；未配 CLI 命令的 Agent 自动不参与派单与互审。"},
     ]
     return {"backend": backend, "steps": steps, "agents": agents,
             "ready": all(x["done"] for x in steps),
@@ -1864,7 +1844,7 @@ def ring_next(aid, ids=None):
     return None
 
 
-def agent_ready_note(aid, *, ready=None, desktop=None):
+def agent_ready_note(aid, *, ready=None):
     a = AGENT_MAP.get(aid) or {}
     if ready is None:
         ready = agent_ready(aid)
@@ -1874,12 +1854,6 @@ def agent_ready_note(aid, *, ready=None, desktop=None):
         return "CLI 通道：无对应命令"
     if a.get("requires_own_api"):
         if a.get("free_tier"):
-            try:
-                ds = DD.status() if desktop is None else desktop
-                if ds.get("window_found") and ds.get("enabled"):
-                    return "桌面版已进群聊；自动派单还需方舟免费 Key"
-            except Exception:
-                pass
             return "待接入：方舟免费额度，领免费 Key 即用（不收费）"
         return "待接入：需在 /setup 单独配置专属线路与 Key"
     return "待接入：缺 API Key"
@@ -3521,7 +3495,7 @@ def mcp_invoke(agent_id, server_name, tool_name=None, arguments=None, query="", 
         if err and (not res or not tool_name):
             return reconnect(err)
         if err and server_name.casefold() == "blender":
-            return False, err + "。可用 local_model 直接建模并生成预览，无需桌面桥接。"
+            return False, err + "。可用 local_model 直接建模并生成预览。"
         if err:
             return False, err
         return _mcp_result(res[-1] if res else None, tool_name, query)
@@ -4899,7 +4873,7 @@ def _finalize_exit():
 
 
 def shutdown(reason="看板浏览器窗口已关闭"):
-    """关闭模式：停调度、停桥接、还剪贴板、关 HTTP 端口、退出进程。"""
+    """关闭模式：停调度、关 HTTP 端口、退出进程。"""
     global SHUTTING_DOWN, PAUSED
     with BROWSER_LOCK:
         if SHUTTING_DOWN:
@@ -4907,10 +4881,6 @@ def shutdown(reason="看板浏览器窗口已关闭"):
         SHUTTING_DOWN = True
     PAUSED = True
     _WAKE.set()
-    try:
-        DD.stop()
-    except Exception:
-        pass
     try:
         ai_log("INFO", "SYSTEM_SHUTDOWN", summary="关闭模式：停止服务并释放资源", result="OK",
                context={"reason": reason, "port": SRV.server_address[1] if SRV else 0})
@@ -5351,8 +5321,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, page.read_bytes(), "text/html; charset=utf-8")
             else:
                 self._send(404, {"error": page.name + " missing"})
-        elif path == "/api/doubao/desktop":
-            self._send(200, DD.status())
         elif path == "/api/browser/status":
             with BROWSER_LOCK:
                 self._send(200, {"auto_close": AUTO_CLOSE, "seen": BROWSER_SEEN,
@@ -5402,9 +5370,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/state":
             q = parse_qs(urlparse(self.path).query)
             since = q.get("since", [None])[0]
-            desktop = DD.status()
             board = q.get("view") == ["board"]
-            stamp = (_BOOT + ":" if board else "") + state_stamp(desktop)
+            stamp = (_BOOT + ":" if board else "") + state_stamp()
             if since and since == stamp:
                 return self._send(200, {"unchanged": True, "stamp": stamp})
             # 每次完整响应使用同一份本地配置，磁盘扫描放在调度锁外。
@@ -5418,7 +5385,7 @@ class Handler(BaseHTTPRequestHandler):
                 agents.append(dict(
                     id=aid, name=a["name"], badge=a["badge"], color=a["color"],
                     model=c["model"], custom=c["custom"], ready=ready,
-                    ready_note=agent_ready_note(aid, ready=ready, desktop=desktop),
+                    ready_note=agent_ready_note(aid, ready=ready),
                     free_tier=bool(a.get("free_tier")),
                     skills=len(agent_skills(aid)), mcp=len(agent_mcp(aid))))
             with LOCK:
@@ -5440,7 +5407,6 @@ class Handler(BaseHTTPRequestHandler):
                     "artifacts": list_artifacts(),
                     "attachments": list_attachments(),
                     "shared": list_shared_files(),
-                    "desktop": desktop,
                     "auto_close": AUTO_CLOSE, "heartbeat_sec": HEARTBEAT_SEC,
                     "browser_tabs": len(BROWSER_TABS),
                     "references": CFG.get("references", []),
@@ -5549,34 +5515,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "auto_close": AUTO_CLOSE})
         if path == "/api/shutdown":
             return self._send(200, {"ok": shutdown("手动关闭"), "reason": "manual"})
-        if path.startswith("/api/doubao/desktop/"):
-            tail = path.rsplit("/", 1)[-1]
-            if tail == "toggle":
-                kw = {}
-                for k in ("enabled", "auto_capture", "auto_send"):
-                    if k in body:
-                        v = body[k]
-                        kw[k] = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
-                return self._send(200, DD.set_options(**kw))
-            if tail == "cancel":
-                return self._send(200, DD.cancel())
-            if tail not in ("send", "answer"):
-                return self._send(404, {"error": "not found"})
-            text = str(body.get("text", "")).strip()
-            tid = str(body.get("task_id", ""))
-            if tail == "send":
-                if not text:
-                    text = desktop_prompt_from_chat()
-                mode = body.get("mode")
-                mode = mode if mode in ("copy", "send") else None
-                ok, res = DD.prepare(text, tid, mode=mode)
-                return self._send(200 if ok else 400, res if ok else {"error": res})
-            msg, err = DD.ingest(text, tid)
-            if err:
-                self._send(400, {"error": err})
-            else:
-                self._send(200, {"ok": True, "msg": msg})
-            return
         if path == "/api/setup":
             scope = str(body.get("scope", "global"))
             aid = str(body.get("agent_id", ""))
@@ -5845,13 +5783,11 @@ class Handler(BaseHTTPRequestHandler):
                 tid = body.get("task_id") or "GLOBAL"
                 if not isinstance(tid, str) or (tid != "GLOBAL" and tid not in TASKS and tid not in BRIEFS):
                     return self._send(404, {"error": "话题不存在，请刷新后重试"})
-                dispatch, desktop = None, None
+                dispatch = None
                 if body.get("dispatch") is True:
                     if not AT_DISPATCH_ENABLED or len(mentions) != 1:
                         return self._send(400, {"error": "需启用点名派单且只 @ 一位 Agent"})
                     aid = mentions[0]
-                    if aid == "doubao" and DD.status().get("enabled"):
-                        return self._send(400, {"error": "桌面豆包请使用独立的发送按钮"})
                     if aid not in ready_ids():
                         return self._send(409, {"error": "点名的 Agent 未就绪或正在冷却"})
                     dispatch = at_dispatch_task(text, aid, tid)
@@ -5861,7 +5797,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     log_event("HUMAN_NOTE", tid, {"text": text[:2000], "mentions": mentions})
                 self._send(200, {"ok": True, "task_id": tid, "mentions": mentions,
-                                 "confirmation": None, "desktop": desktop, "dispatch": dispatch})
+                                 "confirmation": None, "dispatch": dispatch})
             elif path == "/api/control":
                 action = body.get("action")
                 if action == "resume":
@@ -5919,9 +5855,6 @@ def main():
     LIVE = args.live
     PAUSED = not args.start
     replay()
-    DD._on_reply = desktop_reply
-    DD._log = lambda level, event, summary="", **kw: ai_log(level, event, summary=summary, **kw)
-    DD.start()
     spawn(tick)
     spawn(browser_watch)
     print(f"[workbench] {'LIVE' if LIVE else 'DRY-RUN'} | http://127.0.0.1:{args.port} | paused={PAUSED}", flush=True)
