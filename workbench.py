@@ -5150,6 +5150,39 @@ def parse_plan(text):
             "risk_flags": [], "summary": "拆解失败", "tasks": []}
 
 
+_NAMED_ROLES = ("艺术总监", "总设计师", "审核官", "主审", "技术总监")
+
+
+def _bind_named_roles(brief_text, plan):
+    """简报显式指定某 Agent 担任某角色时，把对应角色子任务硬绑定到该 Agent。"""
+    text = str(brief_text or "")
+    bindings = []
+    for aid in ready_ids():
+        name = (AGENT_MAP.get(aid) or {}).get("name", "")
+        for role in _NAMED_ROLES:
+            pat = (r"(?:%s|%s)[^。；\n]{0,24}(?:担任|作为|任)[^。；\n]{0,6}%s"
+                   r"|%s[^。；\n]{0,24}(?:由|指定|交给)\s*%s") % (
+                re.escape(aid), re.escape(name), re.escape(role),
+                re.escape(role), re.escape(aid))
+            if re.search(pat, text, re.I):
+                bindings.append((role, aid))
+                break
+    if not bindings:
+        return plan
+    for task in (plan.get("tasks") or []):
+        if task.get("assignee"):
+            continue
+        scope = str(task.get("title") or "") + " " + str(task.get("description") or "")
+        for role, aid in bindings:
+            if role in scope:
+                task["assignee"] = aid
+                ai_log("INFO", "ROLE_BIND", None, agent=aid, result="OK",
+                       summary="按简报指定绑定 %s：%s" % (role, str(task.get("title") or "")[:60]),
+                       context={"role": role, "agent_id": aid})
+                break
+    return plan
+
+
 def hold_brief_for_task(tid):
     """子任务触发人工闸门时，冻结同一需求下其余排队任务，整体停下来问先生。"""
     t = TASKS.get(tid) or {}
@@ -5271,7 +5304,7 @@ def do_decompose(bid):
                 _consult(bid, planner, err or "拆解调用失败",
                          lambda: b.get("planner") == planner and b["status"] == "DECOMPOSING")
                 raise RuntimeError((err or f"exit={rc}")[-500:])
-            plan = parse_plan(out)
+            plan = _bind_named_roles(b["text"], parse_plan(out))
         else:
             # 演示模式：确定性拆成三项，覆盖已就绪 Agent 与全流程
             ids = ready_ids() or [a["id"] for a in CFG["agents"]]
