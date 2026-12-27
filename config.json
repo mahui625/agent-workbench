@@ -26,7 +26,7 @@
   "stall_threshold_sec": 180,
   "max_auto_retry": 1,
   "tools_enabled": true,
-  "max_tool_steps": 4,
+  "max_tool_steps": 8,
   "web_timeout_sec": 15,
   "web_max_chars": 8000,
   "tool_min_gap_sec": 1.2,
@@ -45,7 +45,7 @@
   "shared_auto_inject_files": 3,
   "shared_auto_inject_chars": 1600,
   "shared_keep_lines": 5,
-  "auto_close_on_browser_exit": true,
+  "auto_close_on_browser_exit": false,
   "browser_heartbeat_sec": 3,
   "browser_grace_sec": 8,
   "agent_auto_decide": true,
@@ -56,10 +56,6 @@
   "mcp_tool_cache_ttl_sec": 300,
   "skill_read_max_chars": 8000,
   "agent_capabilities": {
-    "dsh": {
-      "skill_dirs": [],
-      "mcp_config": ""
-    },
     "codebuddy": {
       "skill_dirs": [
         "~/.workbuddy/skills"
@@ -71,36 +67,13 @@
         "~/.codex/skills"
       ],
       "mcp_config": "~/.codex/config.toml"
-    },
-    "doubao": {
-      "skill_dirs": [],
-      "mcp_config": ""
     }
   },
   "review_ring": {
-    "dsh": "codebuddy",
     "codebuddy": "codex",
-    "codex": "doubao",
-    "doubao": "dsh"
+    "codex": "codebuddy"
   },
   "agents": [
-    {
-      "id": "dsh",
-      "name": "DeepSeek Harness",
-      "badge": "DSH",
-      "color": "#38bdf8",
-      "api_system": "你是「DeepSeek Harness」执行代理，风格严谨、注重事实与可验证结论。收到任务就给出直接可用的产出，简洁分点；不要寒暄。需要联网资料或交付文件时按工具说明调用工具；若任务要求审核，严格按要求的 JSON 输出。",
-      "cmd_prefix": [
-        "<PATH_TO_DSH_CMD>",
-        "--profile",
-        "headless",
-        "--approval-policy",
-        "never"
-      ],
-      "prompt_via": "stdin_arg",
-      "stdin_flag": "-",
-      "cwd": "<WORKSPACE_DIR>"
-    },
     {
       "id": "codebuddy",
       "name": "WorkBuddy",
@@ -133,19 +106,6 @@
       ],
       "prompt_via": "arg",
       "out_flag": "-o",
-      "cwd": "<WORKSPACE_DIR>"
-    },
-    {
-      "id": "doubao",
-      "name": "豆包",
-      "badge": "DB",
-      "color": "#f472b6",
-      "api_system": "你是「豆包」执行代理，中文表达自然、擅长归纳与创意组织，视野偏内容与用户视角。收到任务就给出直接可用的产出，简洁分点；不要寒暄。需要联网资料或交付文件时按工具说明调用工具；若任务要求审核，严格按要求的 JSON 输出。",
-      "requires_own_api": true,
-      "free_tier": true,
-      "api_hint": "火山方舟免费额度线路 https://ark.cn-beijing.volces.com/api/v3；每款豆包语言模型首开赠 50 万 tokens 免费额度、协作计划每日重置免费额度，API Key 免费申请不绑卡。在 /setup 点「免费接入豆包」粘贴免费 Key 即可，额度内不收费。",
-      "cmd_prefix": [],
-      "prompt_via": "arg",
       "cwd": "<WORKSPACE_DIR>"
     }
   ]

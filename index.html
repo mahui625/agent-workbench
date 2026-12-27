@@ -252,6 +252,12 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
     <h2>新建需求</h2>
     <form id="briefForm">
       <textarea id="briefText" required aria-label="需求内容" placeholder="描述目标、交付格式和验收要求"></textarea>
+      <div class="linkadd" style="margin-top:8px">
+        <select id="roleSel" aria-label="指定角色" style="flex:1"><option value="">指定角色…</option></select>
+        <select id="roleAgent" aria-label="担任 Agent" style="flex:1"><option value="">选择 Agent…</option></select>
+        <button type="button" class="sm" id="btnAddRole">＋ 指派</button>
+      </div>
+      <div class="chips" id="roleChips"></div>
       <div class="battach">
         <label for="briefFiles">附件 · 最多 5 个，每个 ≤ 8 MB</label>
         <input type="file" id="briefFiles" multiple accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.svg,.md,.txt,.html,.json,.csv,.yaml,.yml,.xml,.pdf">
@@ -264,6 +270,11 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
       <div class="bmsg" id="briefMsg"></div>
     </form>
     <div id="gateBox" style="margin-top:14px"></div>
+    <div id="orcaGateBox" style="margin-top:10px"></div>
+    <details id="dispatchBox" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">
+      <summary style="cursor:pointer;color:var(--blue);font-size:12px">Dispatch 尝试记录（Orca 治理 · 结束后可查）</summary>
+      <div id="dispatchRows" style="margin-top:6px"></div>
+    </details>
     <details style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
       <summary style="cursor:pointer;color:var(--blue);font-size:12px">手动派单</summary>
     <form id="form" style="margin-top:8px">
@@ -273,6 +284,8 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
       <textarea id="desc"></textarea>
       <label for="assignee">执行 Agent</label>
       <select id="assignee"><option value="">自动派单</option></select>
+      <label for="taskRole">角色（可选，需先选执行 Agent）</label>
+      <select id="taskRole"><option value="">不指定角色</option></select>
       <div id="advOpts" style="margin-top:8px;display:none">
         <label style="font-size:11px"><input type="checkbox" id="optCode"> code 类（独立 worktree）</label>
         <label style="font-size:11px"><input type="checkbox" id="optRace"> 竞速双跑（约 2 倍 token）</label>
@@ -460,7 +473,40 @@ function renderGate() {
       </div>
     </div>`;
   }).join("");
+  const gs = (state.gates || []).filter(g => g.status === "pending");
+  $("orcaGateBox").innerHTML = gs.map(g => {
+    const opts = (g.options || ["approve", "deny"]).map(o =>
+      `<button data-resolve="${esc(g.gate_id)}" data-choice="${esc(o)}">${esc(o)}</button>`).join(" ");
+    return `<div class="gate">
+      <h4>决策闸门 · ${esc(g.gate_id)}${g.kind === "question" ? " · Agent 提问" : ""}</h4>
+      <div>${esc(g.question || "")}</div>
+      <div class="q" style="margin-top:6px">关联 ${esc(g.task_id || "")} · 首次决议锁定，仅人工可批</div>
+      <div class="acts">${opts}</div>
+    </div>`;
+  }).join("");
+  const ds = (state.dispatches || []).slice(0, 12);
+  $("dispatchRows").innerHTML = ds.length ? ds.map(d =>
+    `<div class="q" style="margin:4px 0">${esc(d.dispatch_id)} · ${esc(d.role || "")} @${esc(d.agent || "")}
+      · ${esc(d.state)}${d.outcome ? "/" + esc(d.outcome) : ""}
+      ${d.state === "settled" ? `<button class="sm" data-release="${esc(d.dispatch_id)}">归档</button>` : ""}</div>`
+  ).join("") : `<div class="q">暂无 Dispatch 记录</div>`;
 }
+
+$("orcaGateBox").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-resolve]");
+  if (!b) return;
+  if (!confirm(`确认将闸门 ${b.dataset.resolve} 决议为「${b.dataset.choice}」？首次决议后不可更改。`)) return;
+  const r = await api(`/api/gates/${encodeURIComponent(b.dataset.resolve)}/resolve`, {resolution: b.dataset.choice});
+  if (r.error) alert(r.error);
+  refresh();
+});
+$("dispatchRows").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-release]");
+  if (!b) return;
+  const r = await api(`/api/dispatches/${encodeURIComponent(b.dataset.release)}/release`, {});
+  if (r.error) alert(r.error);
+  refresh();
+});
 
 function renderCols() {
   const groups = ACTIVE_COLS.map(([key, label]) => [label, state.tasks.filter(t => t.status === key)])
@@ -507,6 +553,7 @@ function card(t) {
   return `<div class="tcard ${esc(t.status.toLowerCase())}">
     <div class="ttitle" title="${esc(t.title)}">${esc(t.title)}</div>
     <div class="tmeta"><span title="${esc(t.id)}">#${esc(t.id.slice(-4))}</span>${flow ? `<span>${esc(flow)}</span>` : ""}<span class="pill">R${t.round}</span>${t.branch ? `<span class="pill" title="${esc(t.worktree || "")}">${esc(t.branch)}</span>` : ""}${t.race_slots && t.race_slots.length ? '<span class="pill">竞速</span>' : ""}</div>
+    ${t.role_binding ? `<div class="route">指派 · ${esc(t.role_binding.role)} → ${esc(agentName(t.role_binding.agent_id))} · ${esc(t.role_binding.source)}</div>` : ""}
     ${t.dispatch_reason ? `<div class="route">派单 · ${esc(t.dispatch_reason)}</div>` : ""}
     ${err}${r}
     <details ${open ? "open" : ""} data-tid="${esc(t.id)}"><summary>详情</summary>
@@ -615,12 +662,22 @@ function renderChat() {
 }
 
 let memberKey = "";
-function syncMembers(agents) {
-  const key = JSON.stringify(agents.map(a => [a.id, a.name]));
+function syncMembers(agents, roles) {
+  const key = JSON.stringify([agents.map(a => [a.id, a.name]), roles]);
   if (memberKey === key) return;
   const sel = $("assignee"), previous = sel.value;
   sel.replaceChildren(new Option("自动派单", ""), ...agents.map(a => new Option(a.name, a.id)));
   if (agents.some(a => a.id === previous)) sel.value = previous;
+  const roleOpts = (roles || []).map(r => new Option(r, r));
+  const roleSel = $("roleSel"), prevRole = roleSel.value;
+  roleSel.replaceChildren(new Option("指定角色…", ""), ...roleOpts.map(o => o.cloneNode(true)));
+  if ((roles || []).includes(prevRole)) roleSel.value = prevRole;
+  const taskRole = $("taskRole"), prevTaskRole = taskRole.value;
+  taskRole.replaceChildren(new Option("不指定角色", ""), ...roleOpts);
+  if ((roles || []).includes(prevTaskRole)) taskRole.value = prevTaskRole;
+  const rAgent = $("roleAgent"), prevRA = rAgent.value;
+  rAgent.replaceChildren(new Option("选择 Agent…", ""), ...agents.map(a => new Option(a.name, a.id)));
+  if (agents.some(a => a.id === prevRA)) rAgent.value = prevRA;
   $("atButtons").replaceChildren(...agents.map(a => {
     const button = document.createElement("button");
     button.type = "button";
@@ -671,7 +728,7 @@ function renderOutgoing(rows) {
 
 function render() {
   renderOutgoing(state.outbound || []);
-  syncMembers(state.agents);
+  syncMembers(state.agents, state.named_roles || []);
   tasksById = new Map(state.tasks.map(t => [t.id, t]));
   agentsById = new Map(state.agents.map(a => [a.id, a]));
   const mode = $("mode");
@@ -734,11 +791,32 @@ async function refresh() {
 
 let briefFiles = [], briefLinks = [];
 const bmsg = (msg, ok) => { const e = $("briefMsg"); e.textContent = msg; e.className = "bmsg " + (ok ? "ok" : "err"); };
+const ROLE_SENT = /本轮由([^（\n]{1,40})（([a-z][a-z0-9_-]{1,23})）担任([^。\n]{1,20})。/g;
+function rolePairs(text) {
+  return [...String(text || "").matchAll(ROLE_SENT)].map(m =>
+    ({name:m[1], agent_id:m[2], role:m[3], sentence:m[0]}));
+}
+function renderRoleChips() {
+  $("roleChips").innerHTML = rolePairs($("briefText").value).map((p, i) =>
+    `<span class="chip">${esc(p.role)} → ${esc(p.name)} <b data-ri="${i}" title="移除">×</b></span>`).join("");
+}
 function renderChips() {
   $("fileChips").innerHTML = briefFiles.map((f, i) =>
     `<span class="chip">${esc(cut(f.name, 28))} · ${(f.size / 1024).toFixed(0)}KB <b data-fi="${i}" title="移除">×</b></span>`).join("");
   $("linkChips").innerHTML = briefLinks.map((u, i) =>
     `<span class="chip">${esc(cut(u, 46))} <b data-li="${i}" title="移除">×</b></span>`).join("");
+  renderRoleChips();
+}
+function addRole() {
+  const role = $("roleSel").value, aid = $("roleAgent").value;
+  if (!role || !aid) { bmsg("请选择角色与担任 Agent", false); return; }
+  const a = (state.agents || []).find(x => x.id === aid);
+  if (!a) { bmsg("该 Agent 不在就绪列表", false); return; }
+  const el = $("briefText"), sentence = `本轮由${a.name}（${aid}）担任${role}。`;
+  if (!rolePairs(el.value).some(p => p.role === role && p.agent_id === aid))
+    el.value = (el.value.trimEnd() + "\n" + sentence).trim();
+  renderRoleChips();
+  bmsg("已加入角色指派：" + role + " → " + a.name, true);
 }
 function fileToB64(f) {
   return new Promise((res, rej) => {
@@ -773,6 +851,16 @@ $("linkChips").addEventListener("click", e => {
 $("btnAddLink").addEventListener("click", addLink);
 $("briefLink").addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); addLink(); }
+});
+$("btnAddRole").addEventListener("click", addRole);
+$("briefText").addEventListener("input", renderRoleChips);
+$("roleChips").addEventListener("click", e => {
+  const i = e.target.dataset.ri;
+  if (i === undefined) return;
+  const el = $("briefText"), pairs = rolePairs(el.value);
+  if (!pairs[i]) return;
+  el.value = el.value.replace(pairs[i].sentence, "").replace(/\n{3,}/g, "\n\n").trim();
+  renderRoleChips();
 });
 $("briefForm").addEventListener("submit", async e => {
   e.preventDefault();
@@ -826,8 +914,10 @@ $("form").addEventListener("submit", async e => {
   const title = $("title").value.trim();
   const description = $("desc").value.trim();
   const assignee = $("assignee").value || null;
+  const role = $("taskRole").value || "";
   if (!title) return;
   const body = {title, description, assignee};
+  if (role) body.role = role;
   if (state.worktree_enabled && $("optCode").checked) body.kind = "code";
   if (state.race_enabled && $("optRace").checked) body.race = true;
   const r = await api("/api/tasks", body);
