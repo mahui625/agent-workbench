@@ -379,7 +379,7 @@ def emit_chat(rec):
         post_chat(t.get("reviewer") or "scheduler", "pass", tid, f"《{title}》通过互审，归档完成。", [], role="闭环")
     elif ev == "STATE_CHANGED" and d.get("status") == "BLOCKED":
         if d.get("help_by"):
-            post_chat(d["help_by"], "gate", tid, f"@先生 《{title}》未解决，已停止，不再重试。{d.get('error','')}",
+            post_chat(d["help_by"], "gate", tid, f"@先生 《{title}》已停止自动重试。{d.get('error','')}",
                       ["human"], role="停止求助")
             return
         post_chat(t.get("executor") or "scheduler", "gate", tid,
@@ -434,7 +434,7 @@ def emit_chat(rec):
             label = d.get("title") or (BRIEFS.get(tid) or {}).get("text", tid)[:60]
             post_chat("scheduler", "pass", tid, f"需求《{label}》全部子任务通过互审，闭环完成。", [], role="闭环")
         elif st == "WAITING_HUMAN":
-            post_chat("scheduler", "gate", tid, f"需求暂停（{d.get('gate_type') or '需人工介入'}）：{why}｜@先生 放行 / 取消 / 补充要求。", [], role="闸门")
+            post_chat("scheduler", "gate", tid, f"需求暂停（{d.get('gate_type') or '需人工介入'}）：{why}｜@先生 请在简报卡处理阻塞项或取消需求。", [], role="闸门")
         elif st == "CANCELLED":
             post_chat("scheduler", "reject", tid, f"需求已取消：{why}", [], role="终止")
 
@@ -1050,6 +1050,17 @@ def _track(index, item, include):
         index.pop(item["id"], None)
 
 
+def _sync_queue(task, status):
+    if status == "CANCELLED" and task["status"] in ("QUEUED", "REWORK_QUEUED", "FROZEN"):
+        task.update(status="CANCELLED", error="所属需求已取消")
+        task.pop("frozen_from", None)
+        _ACTIVE.pop(task["id"], None)
+    elif status == "WAITING_HUMAN" and task["status"] in ("QUEUED", "REWORK_QUEUED"):
+        task.update(frozen_from=task["status"], status="FROZEN")
+    elif status == "RUNNING" and task["status"] == "FROZEN":
+        task["status"] = task.pop("frozen_from")
+
+
 def apply_event(rec):
     """运行与回放共用同一个状态入口，索引不写入账本。"""
     global _DONE, _BOARD_REV
@@ -1061,7 +1072,13 @@ def apply_event(rec):
     if is_brief:
         b = BRIEFS[tid]
         _track(_OPEN_BRIEFS, b, b["status"] not in ("DONE", "CANCELLED"))
+        if ev == "BRIEF_STATUS":
+            if b["status"] == "CANCELLED":
+                _BOARD_REV += 1
+            for child in _CHILDREN.get(tid, {}).values():
+                _sync_queue(child, b["status"])
     elif t := TASKS.get(tid):
+        _sync_queue(t, BRIEFS.get(t.get("brief_id"), {}).get("status"))
         _DONE += (t["status"] == "DONE") - (status == "DONE")
         _track(_ACTIVE, t, t["status"] not in ("DONE", "CANCELLED"))
         _track(_RUNNING, t, t["status"] in ("ASSIGNED", "REVIEWING"))
@@ -1119,6 +1136,8 @@ def _apply_changes(rec):
         elif ev == "BRIEF_STATUS":
             b["status"] = d.get("status", b["status"])
             b["reason"] = d.get("reason", "")
+            if b["status"] == "RUNNING":
+                b["gate_type"] = ""
             if d.get("gate_type"):
                 b["gate_type"] = d["gate_type"]
         return
@@ -1207,6 +1226,10 @@ def _apply_changes(rec):
         t["review"] = d.get("review", {})
     elif ev == "HUMAN_DECISION":
         t["status"] = d["status"]
+        if d.get("action") == "retry":
+            t.update(channel_failed=False, gen="", error="", executor=None, reviewer=None,
+                     dispatch_reason="", auto_retry=0, race_slots=[], race_winner="", round=t["round"] + 1,
+                     output="", artifact="", checks=[], trace=[], review=None)
         if t.pop("approval_required", False):
             t["error"] = ""
         t["review"] = dict(t.get("review") or {}, human_note=d.get("note", ""))
@@ -1262,6 +1285,11 @@ def replay():
         MSG_SEQ += 1
     # 重启时把中断中的需求拆解回退到可继续状态
     for b in _OPEN_BRIEFS.values():
+        if b["status"] == "RUNNING":
+            for child in brief_children(b["id"]):
+                if child["status"] == "BLOCKED":
+                    hold_brief_for_task(child["id"])
+                    break
         if b["status"] == "DECOMPOSING" and b.get("planner"):
             log_brief("BRIEF_DECOMPOSING", b["id"], {"planner": None, "reason": "服务重启，重新分配拆解 Agent"})
             log_brief("BRIEF_STATUS", b["id"], {"status": "QUEUED_BRIEF", "reason": "服务重启，等待重新拆解"})
@@ -1995,7 +2023,9 @@ def _chat_request(key, base, model, messages, agent_id=None, *, advice_timeout=N
         result = "NETWORK_ERROR"
         summary = ("验证失败：" if test else "API 调用失败：") + redact(str(exc).replace(key, "[REDACTED]")[:300])
     ok = result == "OK"
-    ai_log("INFO" if ok else "ERROR", "CONFIG_TEST" if test else "API_CALL", agent=agent_id,
+    advisory_error = advice_timeout is not None and result == "NETWORK_ERROR"
+    ai_log("INFO" if ok else "WARN" if advisory_error else "ERROR",
+           "CONSULT_NETWORK" if advisory_error else "CONFIG_TEST" if test else "API_CALL", agent=agent_id,
            result=result, summary=summary, duration_ms=int((time.perf_counter() - start) * 1000),
            metrics=metrics if not test else None, context=context)
     return ok, text if ok else summary
@@ -3426,19 +3456,48 @@ def _build_model(args, stage):
     render = args.get("render", True)
     if render and not blender:
         raise ValueError("未找到 Blender，可改用 render=false 仅生成 CAD 文件")
-    (stage / "params.json").write_text(json.dumps(params, ensure_ascii=False), encoding="utf8")
     def run(label, code, command, marker, timeout):
         script = stage / (label + ".py")
-        script.write_text(code, encoding="utf8")
+        preserved = set(stage.iterdir())
         env = os.environ.copy()
         for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE", "VIRTUAL_ENV"):
             env.pop(key, None)
-        proc = subprocess.run([*command, str(script)], cwd=stage, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        out = proc.stdout.decode("utf8", "replace")
-        if proc.returncode or marker not in out:
-            raise ValueError(f"{label} 失败 ({proc.returncode})：" + redact(out[-500:]))
+        fingerprint = {key: bool(env.get(key)) for key in (
+            "PATH", "TEMP", "TMP", "USERPROFILE", "APPDATA", "PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV")}
+        for attempt in (1, 2):
+            started = time.perf_counter()
+            failure = ""
+            try:
+                if attempt == 2:
+                    for entry in set(stage.iterdir()) - preserved:
+                        if entry.is_dir() and not entry.is_symlink():
+                            shutil.rmtree(entry)
+                        else:
+                            entry.unlink()
+                if label == "FreeCAD":
+                    (stage / "params.json").write_text(json.dumps(params, ensure_ascii=False), encoding="utf8")
+                script.write_text(code, encoding="utf8")
+                proc = subprocess.run([*command, str(script)], cwd=stage, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                rc, raw = proc.returncode, proc.stdout or b""
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                rc, raw = getattr(exc, "winerror", None) or type(exc).__name__, getattr(exc, "stdout", None) or b""
+                failure = redact(str(exc))
+            out = raw.decode("utf8", "replace").strip()
+            ok = rc == 0 and marker in out
+            retry = attempt == 1 and (rc == 5 or (not failure and not out))
+            detail = f"{label} 失败 ({rc})：" + (redact(out)[-500:] or "无输出") + failure
+            ai_log("INFO" if ok else "WARN" if retry else "ERROR", "MODEL_STAGE", args.get("_tid"),
+                   agent=args.get("_agent"), role=label, result="OK" if ok else "RETRY" if retry else "FAILED",
+                   summary=label + " 完成" if ok else detail, duration_ms=int((time.perf_counter()-started)*1000),
+                   context=dict(executable=command[0], script=str(script), cwd=str(stage), params=params,
+                                env_present=fingerprint, stdout_bytes=len(raw), returncode=rc, attempt=attempt))
+            if ok:
+                return
+            if not retry:
+                raise ValueError(detail)
+            time.sleep(0.4)
     run("FreeCAD", _CAD_PROGRAM, [str(cad), "-I", "-B", "-X", "utf8"], "CAD_OK", 50)
     meta = json.loads((stage/"model.json").read_text(encoding="utf8"))
     files = ["Model.FCStd", "Model.step", "model.json"] + [k+".stl" for k in meta["parts"]]
@@ -3498,7 +3557,7 @@ def _mcp_stdio(server, steps):
     _diag_watch = ("PYTHONHOME", "PYTHONPATH", "PYTHONIOENCODING", "PYTHONUTF8", "PYTHONEXECUTABLE",
                    "VIRTUAL_ENV", "UV_INDEX_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                    "NO_PROXY", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "PATH")
-    _diag = {"cmd": Path(str(cmd[0])).name, "cwd": os.getcwd(),
+    _diag = {"cmd": Path(str(cmd[0])).name, "cwd": str(server.get("cwd") or os.getcwd()),
              "env_present": {k: ("1" if env.get(k) else "0") for k in _diag_watch},
              "steps": [str(s[0]) for s in steps], "timeout": MCP_TIMEOUT}
     try:
@@ -4438,8 +4497,11 @@ def _consult(tid, owner, error, alive, *, can_model=False):
                          '返回 JSON {"action":"stop","advice":"建议"}。可选动作：' + options},
                         {"role":"user", "content":"问题：" + problem + "。自身通道已检查。已收到的建议类型：" +
                          ", ".join(sorted(actions)) + "。请勿猜测未提供的参数。"}]
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                break
             ok, reply = _chat_request(cfg["key"], cfg["base"], cfg["model"], messages, peer,
-                                      advice_timeout=max(1, min(6, deadline-time.monotonic())))
+                                      advice_timeout=min(12, remaining))
             if not alive() or SHUTTING_DOWN:
                 break
             if not ok:
@@ -4729,7 +4791,7 @@ def do_execute(tid, executor_id, gen=None, slot=None):
                 with LOCK:
                     if (alive() or (slot and (race_slot(t, slot) or {}).get("status") == "FAILED")) and t["status"] == "ASSIGNED":
                         change_state(tid, "BLOCKED", gen="", help_by=executor_id, channel_failed=True,
-                                     error=_repair_hint(err_tail)[1] + "。" + short_line(redact(err_tail), 160))
+                                     error="本地工具瞬时失败，建议重跑本任务。" + short_line(redact(err_tail), 160))
                         hold_brief_for_task(tid)
                 return
         else:
@@ -4939,8 +5001,14 @@ def do_review(tid, executor_id, reviewer_id, gen=None):
 
 # ---------- 需求自治编排：先生只提需求，Agent 群里拆解 / 派单 / 互审 / 卡住问人 ----------
 
+_NOT_NEGATED = ''.join(
+    rf'(?<!{prefix}[^，。；,;\n]{{{gap}}})'
+    for prefix in ('不', '不得', '禁止', '严禁', '勿', '避免', '不要', '无需') for gap in range(5))
+_OUTPUT_TARGET = r'(?![ \t`「“]*(?:工作台[ \t]*)?(?:\.[/\\])?output[/\\](?![^，。；,;\n]*\.\.))'
 SENSITIVE_RE = re.compile(
-    r"(删除|清空|格式化|覆盖).{0,12}(文件|目录|磁盘|照片|桌面|下载|个人)|"
+    rf"(?:删除|清空|格式化){_OUTPUT_TARGET}.{{0,12}}(?:文件|目录|磁盘|照片|桌面|下载|个人)|"
+    rf"{_NOT_NEGATED}覆盖{_OUTPUT_TARGET}(?!\s*(?:全部|所有)(?![^，。；,;\n]{{0,10}}(?:已有|原有|现有|原文件|个人|桌面|下载|磁盘|照片))[^，。；,;\n]{{0,12}}文件)"
+    r"[^，。；,;\n]{0,12}(?:文件|目录|磁盘|照片|桌面|下载|个人)|"
     r"(发邮件|发消息|发送|公开|分享|发布|上线|部署|推到|提交到)\s*(给|到|上)?\s*(外部|网上|群|客户|生产|github|社交)|"
     r"(付款|支付|下单|购买|转账|充值|花钱)|"
     r"(读取|导出|打印|泄露).{0,10}(密钥|密码|token|api.?key|凭证)|"
@@ -4955,6 +5023,7 @@ def plan_prompt(text, answer="", bid=""):
     return (
         f"你是 {len(pool)} Agent 工作台的调度官，负责把先生的需求拆成可执行的子任务，并分派给已就绪的 Agent。\n"
         f"可选执行者 ID（必须从中选，或留空由系统轮询）：{ids}。\n"
+        "manifest 验收写作‘清单逐项列出除自身外的全部交付文件’，不用‘覆盖全部文件’；明确区分工作台 output/ 和个人目录。\n"
         "执行者只是建议。明确依赖工具时在 description 写 MCP:服务名 或 Skill:目录名，不知道准确名称时不要猜。FreeCAD 可用内置 local_model，不能杜撰 MCP:freecad。\n"
         "互审规则：每个子任务完成后由环里的下一位 Agent 审核；一个 Agent 同时只能占一项任务，所以尽量把子任务均衡分给不同 Agent。\n"
         + agent_status_line() + "\n"
@@ -5033,7 +5102,7 @@ def hold_brief_for_task(tid):
         return
     log_brief("BRIEF_STATUS", bid, {
         "status": "WAITING_HUMAN",
-        "gate_type": t.get("gate_type") or "执行/审核异常",
+        "gate_type": "敏感授权" if t.get("approval_required") else t.get("gate_type") or "执行/审核异常",
         "reason": f"子任务《{t.get('title', tid)}》触发人工闸门：{(t.get('error') or '')[:240]}",
     })
 
@@ -5049,12 +5118,32 @@ def resume_brief_by_task(tid, act):
     b = BRIEFS.get(bid)
     if not b or b["status"] in ("DONE", "CANCELLED"):
         return
-    if act == "cancel":
+    if act in ("cancel", "cancel-chain"):
         log_brief("BRIEF_STATUS", bid, {"status": "WAITING_HUMAN",
                   "reason": "有子任务已取消，需求无法完整交付。请核对后取消该需求并重新提交。"})
-    elif b["status"] == "WAITING_HUMAN" and not any(
-            x["status"] in ("BLOCKED", "CANCELLED") for x in brief_children(bid)):
-        log_brief("BRIEF_STATUS", bid, {"status": "RUNNING", "reason": "已逐项处理阻塞任务"})
+    elif b["status"] == "WAITING_HUMAN":
+        kids = brief_children(bid)
+        blocked = next((x for x in kids if x["status"] == "BLOCKED"), None)
+        if blocked:
+            log_brief("BRIEF_STATUS", bid, {"status": "WAITING_HUMAN",
+                      "gate_type": "敏感授权" if blocked.get("approval_required") else "执行/审核异常",
+                      "reason": f'子任务《{blocked["title"]}》：{blocked["error"][:240]}'})
+        elif not any(x["status"] == "CANCELLED" for x in kids):
+            log_brief("BRIEF_STATUS", bid, {"status": "RUNNING", "reason": "已逐项处理阻塞任务"})
+
+
+def _dependent_chain(task):
+    children = defaultdict(list)
+    for child in brief_children(task.get("brief_id")):
+        for dep in child.get("deps", []):
+            children[dep].append(child["id"])
+    pending, seen = [task["id"]], set()
+    while pending:
+        tid = pending.pop()
+        if tid not in seen:
+            seen.add(tid)
+            pending.extend(children[tid])
+    return [TASKS[tid] for tid in sorted(seen) if TASKS[tid]["status"] not in ("DONE", "CANCELLED")]
 
 
 def parse_mentions(text):
@@ -5176,6 +5265,8 @@ def do_decompose(bid):
                 d["race"] = bool(x.get("race"))
             log_event("TASK_CREATED", tid, d)
             id_map[idx] = tid
+            if TASKS[tid].get("approval_required"):
+                hold_brief_for_task(tid)
 
 
 def collect_brief_actions():
@@ -6203,17 +6294,34 @@ class Handler(BaseHTTPRequestHandler):
                 elif action == "pause":
                     PAUSED = True
                 self._send(200, {"ok": True, "paused": PAUSED})
-            elif re.match(r"^/api/tasks/([^/]+)/(approve|cancel)$", path):
-                tid, act = re.match(r"^/api/tasks/([^/]+)/(approve|cancel)$", path).groups()
+            elif match := re.fullmatch(r"/api/tasks/([^/]+)/(approve|cancel|retry|cancel-chain)", path):
+                tid, act = match.groups()
                 if tid not in TASKS:
                     return self._send(404, {"error": "task not found"})
                 task = TASKS[tid]
                 if task["status"] != "BLOCKED" or body.get("version", task["updated_at"]) != task["updated_at"]:
                     return self._send(409, {"error": "任务已变化或不在等待审批状态，请刷新后核对"})
+                if act in ("retry", "cancel-chain"):
+                    brief = BRIEFS.get(task.get("brief_id"))
+                    if brief and brief["status"] not in ("RUNNING", "WAITING_HUMAN"):
+                        return self._send(409, {"error": "需求状态不允许此操作"})
+                    targets = _dependent_chain(task) if act == "cancel-chain" else [task]
+                    if any(x["id"] in _HELPING.values() or x["status"] in ("ASSIGNED", "REVIEWING") or
+                           any(s.get("status") == "RUNNING" for s in x.get("race_slots", [])) for x in targets):
+                        return self._send(409, {"error": "子链仍有在途操作，请稍后重试"})
+                    if act == "retry":
+                        if task.get("approval_required") or not task.get("channel_failed"):
+                            return self._send(409, {"error": "仅可重跑已授权的通道故障任务"})
+                        log_event("HUMAN_DECISION", tid, {"status": "QUEUED", "action": act, "note": "人工重跑本任务"})
+                    else:
+                        for target in targets:
+                            change_state(target["id"], "CANCELLED", gen="", error="人工取消子链：" + tid)
+                    resume_brief_by_task(tid, act)
+                    return self._send(200, {"ok": True, "status": task["status"]})
                 if act == "cancel":
                     status, note = "CANCELLED", "人工取消"
                 elif task.get("channel_failed"):
-                    return self._send(409, {"error": "通道故障任务未交付，不能直接验收。请核对现有成果后取消并重新派单。"})
+                    return self._send(409, {"error": "通道故障任务未交付，不能直接验收。请重跑本任务或取消子链。"})
                 elif task.get("approval_required"):
                     status, note = "QUEUED", "授权执行，等待派单"
                 else:
@@ -6225,7 +6333,7 @@ class Handler(BaseHTTPRequestHandler):
                     status, note = "DONE", "人工验收放行"
                 log_event("HUMAN_DECISION", tid, {"status": status, "note": body.get("note") or note})
                 resume_brief_by_task(tid, act)
-                self._send(200, {"ok": True, "status": status})
+                self._send(200, {"ok": True, "status": task["status"]})
             else:
                 self._send(404, {"error": "not found"})
 

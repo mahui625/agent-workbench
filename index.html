@@ -360,6 +360,7 @@ const ACTIVE_COLS = [
   ["REVIEW_WAIT", "待互审"],
   ["REVIEWING", "互审中"],
   ["REWORK_QUEUED", "待返工"],
+  ["FROZEN", "已冻结"],
   ["BLOCKED", "待确认"]
 ];
 let state = null;
@@ -426,6 +427,14 @@ function renderStats() {
   $("stats").innerHTML = items.map(([k,v]) => `<div class="stat${k === "待确认" && v ? " attention" : ""}"><span>${k}</span><b>${v}</b></div>`).join("");
 }
 
+function taskActions(t) {
+  if (t.status !== "BLOCKED") return "";
+  const action = t.channel_failed ? "retry" : "approve";
+  const label = t.channel_failed ? "重跑本任务" : t.approval_required ? "授权执行" : "人工验收通过";
+  return `<div class="acts"><button class="green" data-act="${action}" data-id="${esc(t.id)}">${label}</button>
+    <button class="danger" data-act="cancel-chain" data-id="${esc(t.id)}">取消子链</button></div>`;
+}
+
 function renderGate() {
   const bs = (state.briefs || []).filter(b => ["NEEDS_HUMAN", "WAITING_HUMAN"].includes(b.status));
   const hint = $("chatHint");
@@ -433,13 +442,19 @@ function renderGate() {
   hint.textContent = bs.length ? `等待确认 ${bs.length} · 请在对应卡片处理` : "";
   $("dispatchChat").hidden = !state.at_dispatch_enabled;
   $("gateBox").innerHTML = bs.map(b => {
+    const kids = state.tasks.filter(t => t.brief_id === b.id);
+    const blocked = kids.filter(t => t.status === "BLOCKED");
+    const frozen = kids.filter(t => t.status === "FROZEN");
     const qs = (b.questions || []).concat(b.risk_flags || []).join("\n");
     return `<div class="gate">
       <h4>等待确认 · ${esc(b.id)}${b.gate_type ? " · " + esc(b.gate_type) : ""}</h4>
       <div>${esc(short(b.text, 80))}</div>
       ${qs ? `<div class="q" style="margin-top:6px">${esc(cut(qs, 220))}</div>` : ""}
       ${b.reason ? `<div class="q" style="margin-top:6px">${esc(short(b.reason, 90))}</div>` : ""}
+      ${blocked.map(t => `<div class="q">${esc(t.id)} · ${esc(t.title)}：${esc(t.channel_failed ? "本地工具瞬时失败，建议重跑本任务" : t.error)}${taskActions(t)}</div>`).join("")}
+      ${frozen.map(t => `<div>已冻结 · ${esc(t.title)}（${esc(t.id)}） · ${esc(t.deps?.length ? "依赖 " + t.deps.join("、") : "等待简报恢复")}</div>`).join("")}
       <div class="acts">
+        ${blocked.some(t => t.approval_required) ? `<button data-gact="rewrite" data-id="${esc(b.id)}">改写需求</button>` : ""}
         ${b.status === "NEEDS_HUMAN" ? `<button class="green" data-gact="answer" data-id="${esc(b.id)}">${b.risk_flags?.length ? "核对授权" : "答复需求"}</button>` : "<span>请核对阻塞的子任务</span>"}
         <button class="danger" data-gact="cancel" data-id="${esc(b.id)}">取消需求</button>
       </div>
@@ -488,7 +503,7 @@ function card(t) {
   const flow = [t.executor, t.reviewer].filter(Boolean).map(agentName).join(" → ");
   const r = rv ? `<div class="verdict ${esc(rv.verdict)}" title="${esc(cut(oneLine(rv.summary), 200))}"><b>${esc(rv.verdict)}</b>${rv.score != null ? " " + esc(rv.score) : ""} · ${esc(short(rv.summary, 52))}</div>` : "";
   const err = t.error ? `<div class="verdict REJECT" title="${esc(cut(oneLine(t.error), 200))}">${esc(short(t.error, 70))}</div>` : "";
-  const acts = t.status === "BLOCKED" ? `<div class="acts"><button class="green" data-act="approve" data-id="${esc(t.id)}">${t.approval_required ? "授权执行" : "人工验收通过"}</button><button class="danger" data-act="cancel" data-id="${esc(t.id)}">取消</button></div>` : "";
+  const acts = taskActions(t);
   return `<div class="tcard ${esc(t.status.toLowerCase())}">
     <div class="ttitle" title="${esc(t.title)}">${esc(t.title)}</div>
     <div class="tmeta"><span title="${esc(t.id)}">#${esc(t.id.slice(-4))}</span>${flow ? `<span>${esc(flow)}</span>` : ""}<span class="pill">R${t.round}</span>${t.branch ? `<span class="pill" title="${esc(t.worktree || "")}">${esc(t.branch)}</span>` : ""}${t.race_slots && t.race_slots.length ? '<span class="pill">竞速</span>' : ""}</div>
@@ -788,6 +803,13 @@ $("gateBox").addEventListener("click", async e => {
   const brief = state.briefs.find(item => item.id === id);
   if (!brief) return;
   const data = {version:brief.updated_at};
+  if (act === "rewrite") {
+    const input = $("briefText");
+    if (!confirm("将原需求复制到输入框，替换草稿。请改写后另行提交，原需求仍需手动取消。")) return;
+    input.value = brief.text;
+    input.focus();
+    return;
+  }
   if (act === "answer") {
     const questions = [...(brief.questions || []), ...(brief.risk_flags || [])].join("\n");
     data.answer = prompt(`${id}\n${brief.text}\n${questions}\n请填写具体答复或授权范围，提交后将重新拆解。`)?.trim();
@@ -819,15 +841,18 @@ $("form").addEventListener("submit", async e => {
 
 $("btnDemo").addEventListener("click", () => api("/api/demo", {}).then(refresh));
 $("btnCtrl").addEventListener("click", () => api("/api/control", {action: state.paused ? "resume" : "pause"}).then(refresh));
-$("cols").addEventListener("click", async e => {
+async function decideTask(e) {
   const b = e.target.closest("button[data-act]");
   if (!b) return;
   const t = tasksById.get(b.dataset.id);
-  if (!t || !confirm(`${b.textContent}？\n${t.id} · ${t.title}\n${t.description || ""}\n${t.error || ""}`)) return;
+  const warning = b.dataset.act === "cancel-chain" ? "将取消本任务及所有未完成的下游任务，原需求需取消后重新提交。" : "";
+  if (!t || !confirm(`${b.textContent}？${warning}\n${t.id} · ${t.title}\n${t.description || ""}\n${t.error || ""}`)) return;
   const r = await api(`/api/tasks/${encodeURIComponent(t.id)}/${b.dataset.act}`, {version:t.updated_at});
   if (r.error) alert(r.error);
   refresh();
-});
+}
+$("cols").addEventListener("click", decideTask);
+$("gateBox").addEventListener("click", decideTask);
 $("cols").addEventListener("toggle", e => {
   if (e.target.tagName !== "DETAILS") return;
   const id = e.target.dataset.tid;
