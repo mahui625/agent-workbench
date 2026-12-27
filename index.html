@@ -224,6 +224,10 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
 @media(max-width:1100px){.agents{grid-template-columns:repeat(2,minmax(0,1fr))}.wrap{padding:12px}.grid{grid-template-columns:270px minmax(0,1fr)}}
 @media(max-width:820px){.grid{grid-template-columns:minmax(0,1fr)}aside{display:contents}aside .arts{order:2;margin:0}.chatcomposer input{flex-basis:100%}.stats{border:0;padding:0}.boardHead{gap:8px}.panel{padding:12px}}
 @media(max-width:590px){header .hsw{margin-left:auto}header a{margin:0}header{gap:6px}header button{padding:5px 9px}#btnCtrl{margin-left:auto}.agents{gap:7px}.acard{padding:9px}.atop{gap:5px}.aname{font-size:12px}.ab{display:none}.ast{margin:0;padding:1px 5px}.adesc{font-size:11px}.stats{order:3;flex-basis:100%;justify-content:space-between;gap:5px}.stat{gap:4px}.chatlist{padding:0 8px;height:42vh}.msg{gap:7px}.msg .mhead{gap:5px}.mtopic{order:4;flex-basis:100%}.chatcomposer{gap:6px}.atbtns{flex-basis:100%}.arow b{max-width:70%}.mav{width:28px;height:28px}.modal{padding:8px}}
+#outbound{margin:12px 0;border:1px solid var(--amber,#dba449);border-radius:10px;background:var(--panel)}
+#outbound article{padding:14px;display:grid;gap:8px}
+#outbound pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;margin:0}
+#outbound button{margin-right:10px}
 </style>
 </head>
 <body>
@@ -239,6 +243,7 @@ aside .arts:not(:empty){padding:12px 14px;border:1px solid var(--line);backgroun
   <button id="btnCtrl" class="primary">开始派单</button>
 </header>
 
+<section id="outbound" aria-live="polite" hidden></section>
 <div class="agents" id="agents"></div>
 
 <div class="grid">
@@ -612,7 +617,45 @@ function syncMembers(agents) {
   memberKey = key;
 }
 
+function renderOutgoing(rows) {
+  const box = $("outbound");
+  const ids = rows.map(row=>row.id).join(",");
+  if (box.dataset.ids === ids) return;
+  box.dataset.ids = ids;
+  box.hidden = !rows.length;
+  box.replaceChildren(...rows.map(row=>{
+    const card = document.createElement("article");
+    const heading = document.createElement("strong"), content = document.createElement("pre");
+    heading.textContent = "外部请求待确认 · " + row.agent + " · " + row.task + " → " + row.destination;
+    content.textContent = row.content;
+    const note = document.createElement("div"), controls = document.createElement("div");
+    note.textContent = "请核对以下内容可公开。第三方工具可能自行读盘或联网。未确认将在 " +
+      new Date(row.expires*1000).toLocaleTimeString() + " 自动拒绝。";
+    card.append(heading,note,content,controls);
+    for (const allow of [false,true]) {
+      const button = document.createElement("button");
+      button.textContent = allow ? "确认可公开，仅本次" : "拒绝，换方案";
+      button.onclick = async ()=>{
+        for (const b of controls.children) b.disabled = true;
+        try {
+          const result = await api("/api/outbound",{id:row.id,allow});
+          if (!result.ok) throw new Error(result.error || "确认失败");
+          card.remove();
+          if (!box.children.length) box.hidden = true;
+          refresh();
+        } catch(err) {
+          note.textContent = String(err);
+          for (const b of controls.children) b.disabled = false;
+        }
+      };
+      controls.append(button);
+    }
+    return card;
+  }));
+}
+
 function render() {
+  renderOutgoing(state.outbound || []);
   syncMembers(state.agents);
   tasksById = new Map(state.tasks.map(t => [t.id, t]));
   agentsById = new Map(state.agents.map(a => [a.id, a]));

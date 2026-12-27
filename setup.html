@@ -215,6 +215,12 @@ code{color:#aecfff;white-space:normal}
   <div class="msg" role="status" id="doubaoMsg"></div>
 </section>
 
+<section class="card">
+  <h2>工具与联网权限</h2>
+  <p class="sub">API 模式下，已配置的模型会收到任务、共享资料及工具结果。Agent 可自主选择工具，直接查询下列公开技术主题。</p>
+  <p id="publicTopics"></p>
+  <p class="sub">其他搜索词、网页和 MCP 操作在看板逐次确认，45 秒未确认自动拒绝。CLI 和第三方进程自行管理联网，请只运行可信程序。</p>
+</section>
 <section class="card" id="agentPool">
   <h2>添加 Agent <span class="badge" id="discBadge"></span>
     <span class="spacer"></span>
@@ -313,6 +319,7 @@ async function load(){
     if (version !== setupVersion) return;
     if (typeof data.backend !== "string" || !data.agents) throw new Error("成员数据不完整");
     S = data;
+    $("publicTopics").textContent = (S.public_topics || []).join(" · ");
     const accounts = Object.values(S.agents || {});
     const readyCount = accounts.filter(a=>a.ready).length;
     $("status").textContent = S.backend.toUpperCase() + " · " + readyCount + "/" + accounts.length + " 就绪";
@@ -634,7 +641,9 @@ async function confirmStep(key){
   if (r.ok) await loadCli(r);
 }
 async function switchBackend(b){
+  if(b==="cli" && !confirm("CLI 会收到任务和共享上下文，其自身联网不受工作台确认机制控制。确认切换？")) return;
   const r = await api("/api/backend", {backend:b});
+  if(!r.ok) return show($("cliMsg"), r.error || "切换失败", false);
   let msg = b==="cli" ? "已切换至 CLI" : "已切换至 API（原 CLI 配置仍留在本机）";
   if(b==="cli" && !r.cli_ready) msg += "；仍有未就绪步骤，未就绪的 Agent 会被闸门拦下并给出引导";
   show($("cliMsg"), msg, !!r.ok);
