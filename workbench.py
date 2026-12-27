@@ -5170,8 +5170,6 @@ def _bind_named_roles(brief_text, plan):
     if not bindings:
         return plan
     for task in (plan.get("tasks") or []):
-        if task.get("assignee"):
-            continue
         scope = str(task.get("title") or "") + " " + str(task.get("description") or "")
         for role, aid in bindings:
             if role in scope:
