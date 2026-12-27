@@ -1354,13 +1354,20 @@ def _skill_score(skill, query, keys):
     return 100 * exact + 4 * len(keys & names) + len(keys & detail)
 
 
+_NEGATED_CAP = re.compile(
+    r"(?:不|不得|不能|禁止|严禁|勿|避免|不要|无需|别|不用|不可)[^，。；,;\n]{0,8}$", re.I)
+
+
 def capability_matches(task):
     """明确点名的服务或技能必须匹配；描述词仅用于排序，不作为工具可用性证明。"""
     query = (task["title"] + " " + (task.get("description") or "")[:4000]).casefold()
     query = query.split("（来源：先生在群聊", 1)[0]
     keys, matches = _terms(query), {}
-    required = {("MCP " if kind == "mcp" else "Skill ") + name
-                for kind, name in re.findall(r"(?<![a-z0-9_])(mcp|skill)\s*[:：]\s*([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)", query)}
+    required = set()
+    for m in re.finditer(r"(?<![a-z0-9_])(mcp|skill)\s*[:：]\s*([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)", query):
+        if _NEGATED_CAP.search(query[max(0, m.start() - 12):m.start()]):
+            continue
+        required.add(("MCP " if m.group(1) == "mcp" else "Skill ") + m.group(2))
     if not TOOLS_ENABLED or (not CAP_AUTO_DECIDE and not required):
         return {}, required
     for aid in AGENT_MAP:
@@ -1387,8 +1394,8 @@ def dispatch_choices(task, ids, reserved):
             return [], "指定执行者尚未就绪或冷却中"
         if reserved.get(assigned) is not None:
             return [], "等待指定执行者空闲"
-        if re.search(r"(?:mcp|skill)\s*[:：]", task["title"] + " " + (task.get("description") or ""), re.I):
-            matches, required = capability_matches(task)
+        matches, required = capability_matches(task)
+        if required:
             missing = required - matches.get(assigned, (0, set()))[1]
             if missing:
                 return [], "指定执行者缺少 " + "、".join(sorted(missing))
@@ -5024,7 +5031,7 @@ def plan_prompt(text, answer="", bid=""):
         f"你是 {len(pool)} Agent 工作台的调度官，负责把先生的需求拆成可执行的子任务，并分派给已就绪的 Agent。\n"
         f"可选执行者 ID（必须从中选，或留空由系统轮询）：{ids}。\n"
         "manifest 验收写作‘清单逐项列出除自身外的全部交付文件’，不用‘覆盖全部文件’；明确区分工作台 output/ 和个人目录。\n"
-        "执行者只是建议。明确依赖工具时在 description 写 MCP:服务名 或 Skill:目录名，不知道准确名称时不要猜。FreeCAD 可用内置 local_model，不能杜撰 MCP:freecad。\n"
+        "执行者只是建议。明确依赖已配置的 MCP/Skill 时，在 description 写明实际服务名或目录名，不知道准确名称时不要猜；FreeCAD 使用内置 local_model，不要杜撰任何未接入的服务名。\n"
         "互审规则：每个子任务完成后由环里的下一位 Agent 审核；一个 Agent 同时只能占一项任务，所以尽量把子任务均衡分给不同 Agent。\n"
         + agent_status_line() + "\n"
         + f"【先生提出的需求】{text[:4000]}\n"
